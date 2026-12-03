@@ -168,35 +168,90 @@ def _matched_result_notice_id(child: Conversation) -> str:
     )
 
 
+def _is_request_item(row: ConversationItem) -> bool:
+    """Whether the item is an input the child's run answered (user or slash command)."""
+    return isinstance(row.data, SlashCommandData) or (
+        isinstance(row.data, MessageData) and row.data.role == "user" and not row.data.is_meta
+    )
+
+
+def _latest_request_id(child_id: str, store: ConversationStore) -> str | None:
+    """The id of the child's latest input item, or ``None`` when it has none.
+
+    A resumed run starts with a new input in the child conversation, so this
+    id identifies the run a recorded result belongs to; trailing records of a
+    finished run never add one.
+    """
+    after: str | None = None
+    while True:
+        page = store.list_items(child_id, order="desc", limit=100, after=after)
+        for row in page.data:
+            if _is_request_item(row):
+                return row.id
+        if not page.has_more or page.last_id is None:
+            return None
+        after = page.last_id
+
+
+def _result_run_token(label_value: str) -> str:
+    """The run-identity part of a recorded result label value."""
+    return label_value.rpartition(":")[0]
+
+
+def _adopted_marker_tokens(child: Conversation) -> set[str]:
+    """Marker tokens a discovery adoption may have written before the run was identifiable."""
+    return {
+        _completion_marker_id(kind, native_id)
+        for kind, label in (
+            ("task", "omnigent.claude_native.subagent_id"),
+            ("call", "omnigent.claude_native.tool_use_id"),
+        )
+        if (native_id := child.labels.get(label))
+    }
+
+
 def discard_claude_subagent_result_status(child: Conversation, store: ConversationStore) -> None:
     """
-    Retire the recorded result when the child becomes active again, leaving a
+    Retire the recorded result when the child starts a newer run, leaving a
     tombstone that a later discovery replay will not adopt.
 
-    Runs on the ordered live-state worker; result label writes are submitted
-    to the same worker, so a retire never erases a result delivered after its
-    edge. The compare-and-set additionally guards against the label writes
-    that bypass the worker. An absent label is tombstoned too when this child
-    has a return notice: a result was matched to it but its label write
-    failed, and a replay must not restore that result across a resume. A
-    child without a notice has only pre-discovery results, whose discovery
-    adoption is still pending, so it is left alone.
+    Retire an earlier result on the ordered status worker when the child's
+    latest input names a newer run; preserve the tombstone against replay,
+    including when a returned notice exists without a label.
     """
-    recorded = child.labels.get(_RESULT_STATUS_LABEL_KEY)
-    expected: str | None = recorded
+    recorded = child.labels.get(_RESULT_STATUS_LABEL_KEY, "")
+    expected: str | None = recorded or None
+    rebind: str | None = None
     try:
         if claude_subagent_recorded_status(child.labels) is None:
             if (
-                recorded is not None
+                recorded
                 or child.parent_conversation_id is None
                 or store.get_item(child.parent_conversation_id, _matched_result_notice_id(child))
                 is None
             ):
                 return
             expected = None
-        store.replace_label_if(
-            child.id, _RESULT_STATUS_LABEL_KEY, expected=expected, value=_RESULT_RETIRED
-        )
+        else:
+            latest = _latest_request_id(child.id, store)
+            run_token = _result_run_token(recorded)
+            if latest is None or latest == run_token:
+                # No newer run is established: the activity belongs to the
+                # recorded run (or is unattributable).
+                return
+            if run_token in _adopted_marker_tokens(child):
+                status = claude_subagent_recorded_status(child.labels) or ""
+                rebind = _result_status_label(latest, status)
+            else:
+                expected = recorded
+        if rebind is not None:
+            store.replace_label_if(
+                child.id, _RESULT_STATUS_LABEL_KEY, expected=recorded, value=rebind
+            )
+        else:
+            store.replace_label_if(
+                child.id, _RESULT_STATUS_LABEL_KEY, expected=expected, value=_RESULT_RETIRED
+            )
     except Exception:  # display metadata must not interrupt status edges
         _logger.warning("Could not retire Claude subagent result for %s", child.id, exc_info=True)
 
@@ -209,14 +264,7 @@ def _native_request_id(child_id: str, turn_id: str, store: ConversationStore) ->
         page = store.list_items(child_id, order="desc", limit=100, after=after)
         for row in page.data:
             found_response = found_response or row.response_id == turn_id
-            if found_response and (
-                isinstance(row.data, SlashCommandData)
-                or (
-                    isinstance(row.data, MessageData)
-                    and row.data.role == "user"
-                    and not row.data.is_meta
-                )
-            ):
+            if found_response and _is_request_item(row):
                 return row.id
         if not page.has_more or page.last_id is None:
             return None
@@ -320,7 +368,12 @@ async def record_subagent_activity(
             recorded = await _recorded_completion_status(parent_id, child, store)
             if recorded is not None:
                 completion_status, marker_id = recorded
-                label = _result_status_label(marker_id, completion_status)
+                # Name the run by the child's latest input when the transcript
+                # already names it; otherwise keep the marker's token until a
+                # running edge can identify the run.
+                label = _result_status_label(
+                    _latest_request_id(child.id, store) or marker_id, completion_status
+                )
                 # Adopt-if-absent in both branches: a live label or a retire
                 # tombstone outranks the marker, and the compare-and-set keeps
                 # this write from clobbering one that lands concurrently.
@@ -432,13 +485,10 @@ async def _record_claude_subagent_return(
                 continue
             from omnigent.server.routes._sessions.helpers import _publish_child_status_to_parent
 
-            # The label, not the return record below, carries the run's
-            # completion: queue fresh labels with the running edges' ordered
-            # worker, and let a replay only repair an absent label. The record
-            # append is attempted on every delivery either way — it is
-            # idempotent, so a replay also repairs a notice whose original
-            # write failed.
-            label = _result_status_label(item.id, status)
+            # The label names the run by the child's latest input, so a
+            # running edge can tell a newer run from this run's trailing
+            # records; the append below is an idempotent repair.
+            label = _result_status_label(_latest_request_id(child.id, store) or item.id, status)
             if getattr(item, "deduplicated", False):
                 filled = await asyncio.to_thread(
                     store.replace_label_if,

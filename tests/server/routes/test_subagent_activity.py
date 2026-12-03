@@ -388,9 +388,7 @@ async def test_late_discovery_completion_survives_the_first_running_observation(
         # The first running observation drains history that predates the
         # recorded result; it is not a resume and must leave the label alone.
         _publish_child_status_to_parent(child.id, "running")
-        done = threading.Event()
-        session_live_state.submit("test_barrier", done.set)
-        assert await asyncio.to_thread(done.wait, 10)
+        await asyncio.to_thread(_drain_session_live_state)
         assert store.get_labels(child.id, (result_key,))[result_key].endswith(":completed")
 
         # The child goes quiet; its recorded result still completes the row.

@@ -5338,11 +5338,10 @@ def _publish_child_status_to_parent(session_id: str, status: str | None) -> None
         if conv is None or conv.parent_conversation_id is None:
             return
         if status == "running" and _is_claude_native_subagent(conv):
-            # A result recorded for an earlier run must not describe this one.
-            # A child never observed before is draining history, not resuming,
-            # so its first observation leaves the label alone.
-            if conv.live_status is not None:
-                discard_claude_subagent_result_status(conv, store)
+            # A result recorded for an earlier run must not describe this one;
+            # the retire itself tells a newer run from the recorded run's own
+            # trailing records by the child's latest input.
+            discard_claude_subagent_result_status(conv, store)
         parent_id = conv.parent_conversation_id
         items_by_child = store.list_latest_message_items_for_conversations([conv.id], 10)
         summary = _child_session_summary_from_conversation(

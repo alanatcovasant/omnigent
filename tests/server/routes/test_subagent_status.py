@@ -31,6 +31,7 @@ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import SCHEDULED_TASK_RUN_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+from tests._helpers.polling import poll_until_async
 from tests.debug_log_helpers import capture_debug_rows
 from tests.server.routes.test_sessions_runner_relay import _ScriptedRunnerClient
 
@@ -283,6 +284,21 @@ async def _published_and_listed_row(route: _StatusRoute) -> dict[str, Any]:
     return row
 
 
+def _append_child_input(route: _StatusRoute, text: str) -> str:
+    """Append the child-conversation input a (re)started run begins with."""
+    [item] = route.store.append(
+        route.child_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=f"child-turn-{text}",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": text}]),
+            )
+        ],
+    )
+    return item.id
+
+
 async def _record_result(route: _StatusRoute, source_id: str) -> None:
     """Deliver a sub-agent result as a fresh post or, on a repeat, a replay."""
     parent = route.store.get_conversation(route.parent_id)
@@ -304,46 +320,6 @@ async def _record_result(route: _StatusRoute, source_id: str) -> None:
     )
 
 
-async def test_claude_subagent_idle_is_not_completed_until_its_parent_records_the_result(
-    status_route: _StatusRoute,
-) -> None:
-    route = status_route
-    route.store.set_labels(
-        route.child_id,
-        {
-            "omnigent.wrapper": "claude-code-native-ui-subagent",
-            "omnigent.claude_native.subagent_id": "agent-1",
-            "omnigent.claude_native.tool_use_id": "tool-1",
-        },
-    )
-
-    response = await route.client.post(
-        f"/v1/sessions/{route.child_id}/events",
-        json={"type": "subagent.status", "data": {"idle": True}},
-    )
-    assert response.status_code == 202, response.text
-    assert (await _published_and_listed_row(route))["current_task_status"] is None
-
-    parent = route.store.get_conversation(route.parent_id)
-    assert parent is not None
-    await _persist_external_conversation_item(
-        route.parent_id,
-        parent,
-        SessionEventInput(
-            type="external_conversation_item",
-            data={
-                "source_id": "result",
-                "response_id": "parent-turn",
-                "item_type": "function_call_output",
-                "item_data": {"call_id": "tool-1", "output": "Done"},
-                "subagent_return_id": "agent-1",
-            },
-        ),
-        route.store,
-    )
-    assert (await _published_and_listed_row(route))["current_task_status"] == "completed"
-
-
 async def test_resumed_claude_subagent_lull_is_not_completed_until_its_new_result(
     status_route: _StatusRoute,
 ) -> None:
@@ -363,6 +339,7 @@ async def test_resumed_claude_subagent_lull_is_not_completed_until_its_new_resul
     await record_subagent_activity(route.child_id, "delegated", route.store)
 
     # First run: its lull reads as unfinished until the result lands, then Done.
+    _append_child_input(route, "first prompt")
     response = await route.client.post(
         f"/v1/sessions/{route.child_id}/events",
         json={"type": "subagent.status", "data": {"idle": True}},
@@ -373,9 +350,11 @@ async def test_resumed_claude_subagent_lull_is_not_completed_until_its_new_resul
     assert (await _published_and_listed_row(route))["current_task_status"] == "completed"
     assert result_key in route.store.get_labels(route.child_id, (result_key,))
 
-    # The sub-agent resumes: the running edge retires the first run's recorded
-    # result behind a tombstone, so the resumed run's own mid-turn lull cannot
-    # read as Done and no replayed earlier result can restore it.
+    # The sub-agent resumes: its new input arrives, and the running edge
+    # retires the first run's recorded result behind a tombstone, so the
+    # resumed run's own mid-turn lull cannot read as Done and no replayed
+    # earlier result can restore it.
+    _append_child_input(route, "follow-up prompt")
     response = await route.client.post(
         f"/v1/sessions/{route.child_id}/events",
         json={"type": "external_session_status", "data": {"status": "running"}},
@@ -981,6 +960,7 @@ async def test_result_label_write_is_ordered_after_a_queued_running_edge(
     )
     result_key = "omnigent.claude_native.result_status"
 
+    input_1 = _append_child_input(route, "first prompt")
     await record_subagent_activity(route.child_id, "delegated", route.store)
     await _record_result(route, "result-1")
     response = await route.client.post(
@@ -989,11 +969,14 @@ async def test_result_label_write_is_ordered_after_a_queued_running_edge(
     )
     assert response.status_code == 202, response.text
     await _flush_live_state()
-    assert route.store.get_labels(route.child_id, (result_key,))[result_key].endswith(":completed")
+    assert route.store.get_labels(route.child_id, (result_key,)) == {
+        result_key: f"{input_1}:completed"
+    }
 
     # Back up the ordered worker, then queue a running edge behind the blocker
-    # and the resumed run's quick result behind the edge. The retire must run
-    # before the fresh result's label write, never after it.
+    # and the resumed run's quick result behind the edge. Whichever order the
+    # retire and the fresh label write run in, the newer result's label must
+    # survive intact.
     gate = threading.Event()
     session_live_state.submit("test_block", gate.wait)
     try:
@@ -1002,12 +985,23 @@ async def test_result_label_write_is_ordered_after_a_queued_running_edge(
             json={"type": "external_session_status", "data": {"status": "running"}},
         )
         assert response.status_code == 202, response.text
-        threading.Timer(0.2, gate.set).start()
-        await _record_result(route, "result-2")
+        input_2 = _append_child_input(route, "follow-up prompt")
+        delivery = asyncio.create_task(_record_result(route, "result-2"))
+        # The delivery persists its result item before queueing the label
+        # write; release the worker once that handoff has happened.
+        await poll_until_async(
+            lambda: (
+                len(route.store.list_items(route.parent_id, type="function_call_output").data) == 2
+            )
+        )
+        gate.set()
+        await delivery
     finally:
         gate.set()
     await _flush_live_state()
-    assert route.store.get_labels(route.child_id, (result_key,))[result_key].endswith(":completed")
+    assert route.store.get_labels(route.child_id, (result_key,)) == {
+        result_key: f"{input_2}:completed"
+    }
 
 
 async def test_resume_tombstones_a_result_whose_label_write_failed(
@@ -1087,6 +1081,7 @@ async def test_result_replay_repairs_a_failed_returned_notice(
     result_key = "omnigent.claude_native.result_status"
 
     await record_subagent_activity(route.child_id, "delegated", route.store)
+    _append_child_input(route, "first prompt")
 
     def fail_returned_notice_write(conn, cursor, statement, parameters, context, executemany):
         if "session.subagent.returned" in str(parameters):
@@ -1120,8 +1115,92 @@ async def test_result_replay_repairs_a_failed_returned_notice(
 
     # A resume still retires the label, and the resumed run's lull stays
     # unfinished.
+    _append_child_input(route, "follow-up prompt")
     for event_type, data in (
         ("subagent.status", {"idle": True}),
+        ("external_session_status", {"status": "running"}),
+        ("subagent.status", {"idle": True}),
+    ):
+        response = await route.client.post(
+            f"/v1/sessions/{route.child_id}/events",
+            json={"type": event_type, "data": data},
+        )
+        assert response.status_code == 202, response.text
+        await _flush_live_state()
+    route.published.reset_mock()
+    assert route.store.get_labels(route.child_id, (result_key,)) == {result_key: "retired"}
+    listed = await route.client.get(f"/v1/sessions/{route.parent_id}/child_sessions")
+    [row] = listed.json()["data"]
+    assert row["current_task_status"] is None
+
+
+async def test_delayed_same_run_records_do_not_erase_a_completed_result(
+    status_route: _StatusRoute,
+) -> None:
+    """Trailing records of a finished run must not retire its recorded result."""
+    route = status_route
+    route.store.set_labels(
+        route.child_id,
+        {
+            "omnigent.wrapper": "claude-code-native-ui-subagent",
+            "omnigent.claude_native.subagent_id": "agent-1",
+            "omnigent.claude_native.tool_use_id": "tool-1",
+        },
+    )
+    result_key = "omnigent.claude_native.result_status"
+
+    input_1 = _append_child_input(route, "first prompt")
+    await record_subagent_activity(route.child_id, "delegated", route.store)
+
+    # The run goes quiet mid-tool; its lull reads as unfinished.
+    response = await route.client.post(
+        f"/v1/sessions/{route.child_id}/events",
+        json={"type": "subagent.status", "data": {"idle": True}},
+    )
+    assert response.status_code == 202, response.text
+    assert (await _published_and_listed_row(route))["current_task_status"] is None
+
+    # The parent records the result.
+    await _record_result(route, "result-1")
+    assert (await _published_and_listed_row(route))["current_task_status"] == "completed"
+    assert route.store.get_labels(route.child_id, (result_key,)) == {
+        result_key: f"{input_1}:completed"
+    }
+
+    # The same run's trailing records arrive late: a running edge with no new
+    # input must not retire the result it belongs to.
+    response = await route.client.post(
+        f"/v1/sessions/{route.child_id}/events",
+        json={"type": "external_session_status", "data": {"status": "running"}},
+    )
+    assert response.status_code == 202, response.text
+    await _flush_live_state()
+    route.published.reset_mock()
+    assert route.store.get_labels(route.child_id, (result_key,)) == {
+        result_key: f"{input_1}:completed"
+    }
+
+    # A replayed result and a re-POSTed discovery change nothing.
+    await _record_result(route, "result-1")
+    await record_subagent_activity(route.child_id, "delegated", route.store)
+    await _flush_live_state()
+    assert route.store.get_labels(route.child_id, (result_key,)) == {
+        result_key: f"{input_1}:completed"
+    }
+
+    # The lull after the trailing records still reads as completed, published
+    # and listed alike.
+    response = await route.client.post(
+        f"/v1/sessions/{route.child_id}/events",
+        json={"type": "subagent.status", "data": {"idle": True}},
+    )
+    assert response.status_code == 202, response.text
+    assert (await _published_and_listed_row(route))["current_task_status"] == "completed"
+
+    # A genuine resume (a new child input) retires the old result, and the
+    # resumed run's own lull reads as unfinished.
+    _append_child_input(route, "follow-up prompt")
+    for event_type, data in (
         ("external_session_status", {"status": "running"}),
         ("subagent.status", {"idle": True}),
     ):
