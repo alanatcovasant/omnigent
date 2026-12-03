@@ -36,6 +36,7 @@ import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryTicketLayout } from "./FactoryTicketLayout";
 import { FactoryTicketActivity } from "./FactoryTicketActivity";
+import { FactoryTicketPullRequests } from "./FactoryTicketPullRequests";
 
 export { eventSummary } from "./FactoryTicketActivity";
 
@@ -215,6 +216,7 @@ export function FactoryTicketPanel({
           </>
         )}
       </dl>
+      <FactoryTicketPullRequests projectId={projectId} ticketId={ticketId} />
       <LinkedSessions projectId={projectId} ticketId={ticketId} />
     </div>
   );
