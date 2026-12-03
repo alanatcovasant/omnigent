@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import logging
 import re
+from collections.abc import Mapping
 from typing import Literal
 
 from omnigent.entities import (
@@ -123,7 +124,8 @@ async def _recorded_completion_status(
     parent_id: str,
     child: Conversation,
     store: ConversationStore,
-) -> str | None:
+) -> tuple[str, str] | None:
+    """The recorded completion marker's status and id, task id preferred over call id."""
     for kind, label in (
         ("task", "omnigent.claude_native.subagent_id"),
         ("call", "omnigent.claude_native.tool_use_id"),
@@ -132,8 +134,71 @@ async def _recorded_completion_status(
         if native_id:
             status = await asyncio.to_thread(_completion_status, parent_id, kind, native_id, store)
             if status:
-                return status
+                return status, _completion_marker_id(kind, native_id)
     return None
+
+
+_RESULT_STATUS_LABEL_KEY = "omnigent.claude_native.result_status"
+_RESULT_RETIRED = "retired"
+
+
+def _result_status_label(result_key: str, status: str) -> str:
+    """Label value naming the recorded result and its terminal status."""
+    return f"{result_key}:{status}"
+
+
+def claude_subagent_recorded_status(labels: Mapping[str, str]) -> str | None:
+    """The terminal status the parent last recorded for a Claude sub-agent's current run."""
+    status = labels.get(_RESULT_STATUS_LABEL_KEY, "").rpartition(":")[2]
+    return status if status in _TERMINAL_STATUSES else None
+
+
+def _lifecycle_record_id(child: Conversation, phase: str, turn_id: str | None) -> str:
+    """The stable id of the parent-transcript record for one child lifecycle edge."""
+    key = f"{child.id}:{phase}:{turn_id or ''}"
+    return hashlib.sha256(key.encode()).hexdigest()[:32]
+
+
+def _matched_result_notice_id(child: Conversation) -> str:
+    """The return-notice record of the last result matched to this child."""
+    return _lifecycle_record_id(
+        child,
+        "returned",
+        child.labels.get("omnigent.claude_native.tool_use_id") or child.id,
+    )
+
+
+def discard_claude_subagent_result_status(child: Conversation, store: ConversationStore) -> None:
+    """
+    Retire the recorded result when the child becomes active again, leaving a
+    tombstone that a later discovery replay will not adopt.
+
+    Runs on the ordered live-state worker; result label writes are submitted
+    to the same worker, so a retire never erases a result delivered after its
+    edge. The compare-and-set additionally guards against the label writes
+    that bypass the worker. An absent label is tombstoned too when this child
+    has a return notice: a result was matched to it but its label write
+    failed, and a replay must not restore that result across a resume. A
+    child without a notice has only pre-discovery results, whose discovery
+    adoption is still pending, so it is left alone.
+    """
+    recorded = child.labels.get(_RESULT_STATUS_LABEL_KEY)
+    expected: str | None = recorded
+    try:
+        if claude_subagent_recorded_status(child.labels) is None:
+            if (
+                recorded is not None
+                or child.parent_conversation_id is None
+                or store.get_item(child.parent_conversation_id, _matched_result_notice_id(child))
+                is None
+            ):
+                return
+            expected = None
+        store.replace_label_if(
+            child.id, _RESULT_STATUS_LABEL_KEY, expected=expected, value=_RESULT_RETIRED
+        )
+    except Exception:  # display metadata must not interrupt status edges
+        _logger.warning("Could not retire Claude subagent result for %s", child.id, exc_info=True)
 
 
 def _native_request_id(child_id: str, turn_id: str, store: ConversationStore) -> str | None:
@@ -224,8 +289,7 @@ async def record_subagent_activity(
             request_id = await asyncio.to_thread(_native_request_id, child.id, turn_id, store)
             if request_id is not None:
                 turn_id = request_id
-        key = f"{child.id}:{phase}:{turn_id or ''}"
-        stable_id = hashlib.sha256(key.encode()).hexdigest()[:32]
+        stable_id = _lifecycle_record_id(child, phase, turn_id)
         item = NewConversationItem(
             type="resource_event",
             stable_id=stable_id,
@@ -250,24 +314,45 @@ async def record_subagent_activity(
                 "omnigent.claude_native.tool_use_id",
             )
         ):
-            # A quick result may reach the parent before child discovery runs.
-            completion_status = await _recorded_completion_status(parent_id, child, store)
-            if completion_status:
-                await record_subagent_activity(
+            # A quick result may reach the parent before child discovery runs;
+            # a discovery retry reconciles a failed adoption. Neither may
+            # overwrite a newer result or a retire tombstone.
+            recorded = await _recorded_completion_status(parent_id, child, store)
+            if recorded is not None:
+                completion_status, marker_id = recorded
+                label = _result_status_label(marker_id, completion_status)
+                # Adopt-if-absent in both branches: a live label or a retire
+                # tombstone outranks the marker, and the compare-and-set keeps
+                # this write from clobbering one that lands concurrently.
+                adopted = await asyncio.to_thread(
+                    store.replace_label_if,
                     child.id,
-                    "returned",
-                    store,
-                    parent_id=parent_id,
-                    turn_id=child.labels.get("omnigent.claude_native.tool_use_id") or child.id,
-                    status=completion_status,
+                    _RESULT_STATUS_LABEL_KEY,
+                    expected=None,
+                    value=label,
                 )
+                if adopted:
+                    from omnigent.server.routes._sessions.helpers import (
+                        _publish_child_status_to_parent,
+                    )
+
+                    # The parent's result can land after the child's quiet row was published.
+                    _publish_child_status_to_parent(child.id, None)
+                    await record_subagent_activity(
+                        child.id,
+                        "returned",
+                        store,
+                        parent_id=parent_id,
+                        turn_id=child.labels.get("omnigent.claude_native.tool_use_id") or child.id,
+                        status=completion_status,
+                    )
     except Exception:  # display metadata must not interrupt child delivery
         _logger.warning("Could not record subagent activity for %s", child_id, exc_info=True)
 
 
 async def record_claude_subagent_return(
     parent_id: str,
-    item: NewConversationItem | ConversationItem,
+    item: ConversationItem,
     store: ConversationStore,
 ) -> None:
     """Match an actual Claude result to its child; launch handles are not results."""
@@ -319,9 +404,11 @@ def claude_subagent_completion_markers(
 
 async def _record_claude_subagent_return(
     parent_id: str,
-    item: NewConversationItem | ConversationItem,
+    item: ConversationItem,
     store: ConversationStore,
 ) -> None:
+    from omnigent.server import session_live_state
+
     task_ids, call_ids = _claude_completion_ids(item)
     if not task_ids and not call_ids:
         return
@@ -338,15 +425,42 @@ async def _record_claude_subagent_return(
             status = task_ids.get(
                 child.labels.get("omnigent.claude_native.subagent_id", "")
             ) or call_ids.get(child.labels.get("omnigent.claude_native.tool_use_id", ""))
-            if status:
-                await record_subagent_activity(
+            if status is None:
+                continue
+            from omnigent.server.routes._sessions.helpers import _publish_child_status_to_parent
+
+            # The label, not the return record below, carries the run's
+            # completion: queue fresh labels with the running edges' ordered
+            # worker, and let a replay only repair an absent label.
+            label = _result_status_label(item.id, status)
+            if getattr(item, "deduplicated", False):
+                filled = await asyncio.to_thread(
+                    store.replace_label_if,
                     child.id,
-                    "returned",
-                    store,
-                    parent_id=parent_id,
-                    turn_id=child.labels.get("omnigent.claude_native.tool_use_id") or child.id,
-                    status=status,
+                    _RESULT_STATUS_LABEL_KEY,
+                    expected=None,
+                    value=label,
                 )
+                if not filled:
+                    continue
+            else:
+                await asyncio.wrap_future(
+                    session_live_state.submit(
+                        "claude_result_label",
+                        store.set_labels,
+                        child.id,
+                        {_RESULT_STATUS_LABEL_KEY: label},
+                    )
+                )
+            _publish_child_status_to_parent(child.id, None)
+            await record_subagent_activity(
+                child.id,
+                "returned",
+                store,
+                parent_id=parent_id,
+                turn_id=child.labels.get("omnigent.claude_native.tool_use_id") or child.id,
+                status=status,
+            )
         if not page.has_more or page.last_id is None:
             return
         after = page.last_id

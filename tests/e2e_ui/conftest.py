@@ -175,6 +175,19 @@ def open_right_rail(page: Page) -> None:
     expect(page.get_by_role("complementary", name="Workspace")).to_be_visible()
 
 
+def _open_agents_rail(page: Page):
+    """Expand the Workspace rail and select its Agents tab.
+
+    :param page: Page on a ``/c/<id>`` route.
+    :returns: The rail locator, for scoping row lookups to the desktop rail
+        (the hidden mobile drawer mirrors the same testids).
+    """
+    open_right_rail(page)
+    rail = page.get_by_role("complementary", name="Workspace")
+    rail.get_by_role("tab", name=re.compile("^Agents")).click()
+    return rail
+
+
 def stub_session_pull_requests(
     page: Page, listed: Callable[[], list[dict[str, Any]]], unlink: Callable[[str], None]
 ) -> None:

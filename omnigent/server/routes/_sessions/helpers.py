@@ -337,6 +337,10 @@ from omnigent.server.schemas import (
 from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_metadata_logging import harness_attributes
 from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
+from omnigent.server.subagent_activity import (
+    claude_subagent_recorded_status,
+    discard_claude_subagent_result_status,
+)
 from omnigent.spec.types import (
     AgentSpec,
     Phase,
@@ -5292,7 +5296,7 @@ def _require_permission_mode_forward(
     return settled if isinstance(settled, str) and settled else mode
 
 
-def _publish_child_status_to_parent(session_id: str, status: str) -> None:
+def _publish_child_status_to_parent(session_id: str, status: str | None) -> None:
     """
     Mirror a status transition onto the session's parent stream.
 
@@ -5313,6 +5317,7 @@ def _publish_child_status_to_parent(session_id: str, status: str) -> None:
         e.g. ``"conv_child123"``.
     :param status: The new status, e.g. ``"running"``. Captured here rather
         than re-read on the worker so each edge fans out its own value.
+        ``None`` republishes the current status, e.g. once a sub-agent's result lands.
     """
     store = session_live_state.conversation_store()
     if store is None:
@@ -5332,6 +5337,12 @@ def _publish_child_status_to_parent(session_id: str, status: str) -> None:
         )
         if conv is None or conv.parent_conversation_id is None:
             return
+        if status == "running" and _is_claude_native_subagent(conv):
+            # A result recorded for an earlier run must not describe this one.
+            # A child never observed before is draining history, not resuming,
+            # so its first observation leaves the label alone.
+            if conv.live_status is not None:
+                discard_claude_subagent_result_status(conv, store)
         parent_id = conv.parent_conversation_id
         items_by_child = store.list_latest_message_items_for_conversations([conv.id], 10)
         summary = _child_session_summary_from_conversation(
@@ -12576,6 +12587,11 @@ def _child_session_summary_from_conversation(
         busy = False
     last_task_error = _last_task_error_from_labels(labels)
     current_task_status = _child_session_current_task_status_from_cached_status(cached_status)
+    if current_task_status == "completed" and _is_claude_native_subagent(conv):
+        # The forwarder's idle only means the transcript went quiet, so a
+        # Claude sub-agent is finished only once its parent recorded a result
+        # for the current run.
+        current_task_status = claude_subagent_recorded_status(conv.labels)
     if last_task_error is not None:
         current_task_status = "failed"
 

@@ -55,9 +55,9 @@ from playwright.sync_api import Page, Route, expect
 from tests._helpers.session import bind_session_runner, bundle_files, post_session_bundle
 from tests.e2e_ui.conftest import (
     _ensure_runner_online,
+    _open_agents_rail,
     _server_state,
     configure_mock_llm,
-    open_right_rail,
 )
 
 _AGENT_NAME = "stale_transcript_dispatcher"
@@ -283,19 +283,6 @@ def _release_gate(mock_url: str) -> None:
     resp = httpx.post(f"{mock_url}/gate/release", timeout=5.0, trust_env=False)
     resp.raise_for_status()
     assert resp.json()["released"], "gate release found nothing pending"
-
-
-def _open_agents_rail(page: Page):
-    """Expand the Workspace rail and select its Agents tab.
-
-    :param page: Page on a ``/c/<id>`` route.
-    :returns: The rail locator, for scoping row lookups to the desktop rail
-        (the hidden mobile drawer mirrors the same testids).
-    """
-    open_right_rail(page)
-    rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name=re.compile("^Agents")).click()
-    return rail
 
 
 # Nightly: full dispatch + gated child turn + auto-wake UI journey — the same
