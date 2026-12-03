@@ -14,18 +14,22 @@ import { cn } from "@/lib/utils";
 import {
   canEditBoard,
   factoryKeys,
+  formatTicketCount,
   getFactorySettings,
   getReadState,
   getTicketSummary,
   listTickets,
   searchTickets,
+  ticketGroupings,
   type FactoryStage,
   type StageCount,
   type Ticket,
+  type TicketGroup,
 } from "@/lib/factoryApi";
 import { endStages, stageOutcome } from "@/lib/factoryStages";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
+import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { useProjectComposerStore } from "./ProjectHomeHeader";
 import { PROJECT_PANEL_TICKET_PARAM, projectTicketPanelSearch } from "./projectHomeNavigation";
@@ -206,6 +210,7 @@ function FactoryProjectHome({
           projectId={projectId}
           projectName={projectName}
           stages={stages}
+          groupings={ticketGroupings(settings.data)}
           searchQuery={searchQuery}
           selectedTicketId={ticketId}
           teamButton={
@@ -254,6 +259,7 @@ function FactoryTicketBoard({
   projectId,
   projectName,
   stages,
+  groupings,
   searchQuery,
   selectedTicketId,
   overlayClearance,
@@ -262,11 +268,16 @@ function FactoryTicketBoard({
   projectName: string;
   stages: FactoryStage[];
   teamButton: ReactNode;
+  /** Groupings the server can page exactly; none hides the Group menu. */
+  groupings: TicketGroup[];
   searchQuery: string;
   selectedTicketId: string | null;
   overlayClearance?: string;
 }) {
   const searchTerm = useDebouncedValue(searchQuery.trim(), SEARCH_DEBOUNCE_MS);
+  const [chosenGroup, setChosenGroup] = useState<TicketGroup | null>(null);
+  // A grouping the server stops offering falls back to the stage columns.
+  const group = chosenGroup !== null && groupings.includes(chosenGroup) ? chosenGroup : null;
   const summary = useQuery({
     queryKey: [...factoryKeys.board(projectId), "summary"],
     queryFn: () => getTicketSummary(projectId),
@@ -305,27 +316,60 @@ function FactoryTicketBoard({
   };
   const foldFinished =
     searchTerm === "" && ends.length > 1 ? () => toggleFinished(false) : undefined;
+  const toolbar = (
+    <div className="flex shrink-0 items-center gap-3 px-4 pb-3">
+      {searchTerm !== "" && (
+        <p className="text-sm text-muted-foreground" aria-live="polite">
+          {searchStatus}
+        </p>
+      )}
+      {searchTerm !== "" && search.isError && (
+        <Button
+          variant="outline"
+          size="xs"
+          onClick={() =>
+            void (search.isFetchNextPageError ? search.fetchNextPage() : search.refetch())
+          }
+        >
+          Try again
+        </Button>
+      )}
+      {/* Search lists its matches by stage, so the grouping applies once the search clears. */}
+      {searchTerm === "" && groupings.length > 0 && (
+        <TicketGroupMenu groupings={groupings} group={group} onChange={setChosenGroup} />
+      )}
+      {teamButton}
+    </div>
+  );
+  if (searchTerm === "" && group !== null) {
+    return (
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {toolbar}
+        <FactoryTicketGroups
+          key={group}
+          projectId={projectId}
+          projectName={projectName}
+          stages={stages}
+          group={group}
+          stageCounts={counts}
+          renderCards={(tickets, emptyLabel, stage) => (
+            <TicketCards
+              tickets={tickets}
+              // Read markers page by stage only, so filtered cells show none, as search does.
+              unread={[]}
+              cancelled={stageOutcome(stages, stage) === "cancelled"}
+              selectedTicketId={selectedTicketId}
+              emptyLabel={emptyLabel}
+            />
+          )}
+          overlayClearance={overlayClearance}
+        />
+      </div>
+    );
+  }
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div className="flex shrink-0 items-center gap-3 px-4 pb-3">
-        {searchTerm !== "" && (
-          <p className="text-sm text-muted-foreground" aria-live="polite">
-            {searchStatus}
-          </p>
-        )}
-        {searchTerm !== "" && search.isError && (
-          <Button
-            variant="outline"
-            size="xs"
-            onClick={() =>
-              void (search.isFetchNextPageError ? search.fetchNextPage() : search.refetch())
-            }
-          >
-            Try again
-          </Button>
-        )}
-        {teamButton}
-      </div>
+      {toolbar}
       <div
         role="region"
         aria-label={`${projectName} ticket board`}
@@ -341,7 +385,7 @@ function FactoryTicketBoard({
               key={stage.id}
               projectId={projectId}
               stage={stage}
-              countLabel={count && formatCount(count)}
+              countLabel={count && formatTicketCount(count)}
               cancelled={cancelled}
               onFold={stage === ends[0] ? foldFinished : undefined}
               selectedTicketId={selectedTicketId}
@@ -397,10 +441,6 @@ function FactoryTicketBoard({
   );
 }
 
-function formatCount(count: StageCount): string {
-  return `${count.count}${count.more ? "+" : ""}`;
-}
-
 /** Folded end lanes: their total, each stage's count in the label, and a way to open them. */
 function FinishedStrip({
   stages,
@@ -414,15 +454,14 @@ function FinishedStrip({
   const known = stages.map((stage) => counts.get(stage.id));
   const loaded = known.every((count) => count !== undefined);
   const total = loaded
-    ? formatCount({
-        id: "finished",
+    ? formatTicketCount({
         count: known.reduce((sum, count) => sum + (count?.count ?? 0), 0),
         more: known.some((count) => count?.more),
       })
     : undefined;
   const parts = stages.map((stage, index) => {
     const count = known[index];
-    return count ? `${formatCount(count)} ${stage.name}` : stage.name;
+    return count ? `${formatTicketCount(count)} ${stage.name}` : stage.name;
   });
   return (
     <section

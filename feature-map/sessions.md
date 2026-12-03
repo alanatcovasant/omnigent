@@ -166,8 +166,12 @@ the header menu), and each place is a separate entry point.
   the project has opted in, project home shows stage lanes and ticket search in
   place of session Kanban. Selecting a card opens ticket details, comments and
   linked sessions. Viewers can read; Editors and Managers can create, edit and
-  move tickets. Older servers without ticket-service availability retain the
-  sessions board (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
+  move tickets. On servers with ticket filters, **Group** splits the stage
+  columns into server-listed Assignee or Kind lanes, and Owner lanes where the
+  database compares owner ids exactly; each cell pages on its own, and lanes
+  past the eighth start collapsed. Older servers without ticket-service
+  availability retain the sessions board
+  (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
   The board’s **Team** button opens the mandate, roles and role-session controls.
   The owner’s **Factory** switch in Project settings enables or disables the board
   (`web/src/projectHome/FactoryTeamDialog.test.tsx`).
