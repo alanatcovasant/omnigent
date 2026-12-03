@@ -43,6 +43,7 @@ from omnigent.db.utils import (
 )
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.file_lifecycle import FILES_DELETING
 from omnigent.factory.identity_store import (
     IDENTITY_MAX_COUNT,
     LEAD_IDENTITY_UUID,
@@ -413,6 +414,11 @@ class SqlAlchemyFactorySettingsStore:
             _require_allowed(row, list(checked), actor_user_id, actor_level)
             config = decode_config(row.config)
             settings = factory_settings(config)
+            if settings.get(FILES_DELETING):
+                raise OmnigentError(
+                    "Project deletion is in progress; retry deletion before changing settings",
+                    code=ErrorCode.CONFLICT,
+                )
             lead = session.get(
                 SqlProjectIdentity, (current_workspace_id(), project_id, LEAD_IDENTITY_UUID)
             )
