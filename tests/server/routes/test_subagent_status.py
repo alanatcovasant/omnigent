@@ -1042,13 +1042,13 @@ async def test_resume_tombstones_a_result_whose_label_write_failed(
     # The resumed run's running edge tombstones the missing label: the result
     # was delivered to this already-existing child, so a replay must not
     # restore it across the resume.
-    for status in ("idle", "running"):
+    for event_type, data in (
+        ("subagent.status", {"idle": True}),
+        ("external_session_status", {"status": "running"}),
+    ):
         response = await route.client.post(
             f"/v1/sessions/{route.child_id}/events",
-            json={
-                "type": "external_session_status" if status == "running" else "subagent.status",
-                "data": {"status": "running"} if status == "running" else {"idle": True},
-            },
+            json={"type": event_type, "data": data},
         )
         assert response.status_code == 202, response.text
         await _flush_live_state()
@@ -1064,6 +1064,73 @@ async def test_resume_tombstones_a_result_whose_label_write_failed(
     )
     assert response.status_code == 202, response.text
     await _flush_live_state()
+    route.published.reset_mock()
+    assert route.store.get_labels(route.child_id, (result_key,)) == {result_key: "retired"}
+    listed = await route.client.get(f"/v1/sessions/{route.parent_id}/child_sessions")
+    [row] = listed.json()["data"]
+    assert row["current_task_status"] is None
+
+
+async def test_result_replay_repairs_a_failed_returned_notice(
+    status_route: _StatusRoute,
+) -> None:
+    """A replay appends a notice whose original write failed; the label is untouched."""
+    route = status_route
+    route.store.set_labels(
+        route.child_id,
+        {
+            "omnigent.wrapper": "claude-code-native-ui-subagent",
+            "omnigent.claude_native.subagent_id": "agent-1",
+            "omnigent.claude_native.tool_use_id": "tool-1",
+        },
+    )
+    result_key = "omnigent.claude_native.result_status"
+
+    await record_subagent_activity(route.child_id, "delegated", route.store)
+
+    def fail_returned_notice_write(conn, cursor, statement, parameters, context, executemany):
+        if "session.subagent.returned" in str(parameters):
+            raise RuntimeError("notice write failed")
+
+    event.listen(route.store._conv_engine, "after_cursor_execute", fail_returned_notice_write)
+    try:
+        await _record_result(route, "result-1")
+    finally:
+        event.remove(route.store._conv_engine, "after_cursor_execute", fail_returned_notice_write)
+    await _flush_live_state()
+    # The label landed; the notice did not.
+    assert route.store.get_labels(route.child_id, (result_key,))[result_key].endswith(":completed")
+    assert [
+        row
+        for row in route.store.list_items(route.parent_id, type="resource_event").data
+        if row.data.event_type == "session.subagent.returned"
+    ] == []
+
+    # The forwarder's replay deduplicates the result, yet repairs the notice
+    # without touching the label.
+    await _record_result(route, "result-1")
+    [notice] = [
+        row
+        for row in route.store.list_items(route.parent_id, type="resource_event").data
+        if row.data.event_type == "session.subagent.returned"
+    ]
+    assert notice.data.resource_id == route.child_id
+    assert notice.data.resource["status"] == "completed"
+    assert route.store.get_labels(route.child_id, (result_key,))[result_key].endswith(":completed")
+
+    # A resume still retires the label, and the resumed run's lull stays
+    # unfinished.
+    for event_type, data in (
+        ("subagent.status", {"idle": True}),
+        ("external_session_status", {"status": "running"}),
+        ("subagent.status", {"idle": True}),
+    ):
+        response = await route.client.post(
+            f"/v1/sessions/{route.child_id}/events",
+            json={"type": event_type, "data": data},
+        )
+        assert response.status_code == 202, response.text
+        await _flush_live_state()
     route.published.reset_mock()
     assert route.store.get_labels(route.child_id, (result_key,)) == {result_key: "retired"}
     listed = await route.client.get(f"/v1/sessions/{route.parent_id}/child_sessions")

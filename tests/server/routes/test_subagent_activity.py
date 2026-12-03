@@ -410,3 +410,62 @@ def _drain_session_live_state() -> None:
     done = threading.Event()
     session_live_state.submit("test_barrier", done.set)
     assert done.wait(10)
+
+
+async def test_discovery_retry_repairs_a_failed_returned_notice(db_uri: str) -> None:
+    """A discovery retry appends a notice whose original write failed."""
+    store = SqlAlchemyConversationStore(db_uri)
+    parent = store.create_conversation()
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "source_id": "result",
+            "response_id": "parent-turn",
+            "item_type": "function_call_output",
+            "item_data": {"call_id": "tool-1", "output": "Done"},
+            "subagent_return_id": "agent-1",
+        },
+    )
+    await _persist_external_conversation_item(parent.id, parent, body, store)
+    child = store.create_conversation(parent_conversation_id=parent.id, title="Explore:agent-1")
+    store.set_labels(
+        child.id,
+        {
+            "omnigent.wrapper": "claude-code-native-ui-subagent",
+            "omnigent.claude_native.subagent_id": "agent-1",
+            "omnigent.claude_native.tool_use_id": "tool-1",
+        },
+    )
+    store.set_session_live_status(child.id, "idle")
+
+    def fail_returned_notice_write(conn, cursor, statement, parameters, context, executemany):
+        if "session.subagent.returned" in str(parameters):
+            raise RuntimeError("notice write failed")
+
+    # First discovery adopts the recorded result but its notice write fails.
+    event.listen(store._conv_engine, "after_cursor_execute", fail_returned_notice_write)
+    try:
+        await record_subagent_activity(child.id, "delegated", store)
+    finally:
+        event.remove(store._conv_engine, "after_cursor_execute", fail_returned_notice_write)
+    result_key = "omnigent.claude_native.result_status"
+    assert store.get_labels(child.id, (result_key,))[result_key].endswith(":completed")
+    assert [
+        row
+        for row in store.list_items(parent.id, type="resource_event").data
+        if row.data.event_type == "session.subagent.returned"
+    ] == []
+
+    # The retry deduplicates its delegated record yet repairs the notice.
+    await record_subagent_activity(child.id, "delegated", store)
+    [notice] = [
+        row
+        for row in store.list_items(parent.id, type="resource_event").data
+        if row.data.event_type == "session.subagent.returned"
+    ]
+    assert notice.data.resource_id == child.id
+    assert notice.data.resource["status"] == "completed"
+    child_row = store.get_conversation(child.id)
+    assert child_row is not None
+    [summary] = await _child_session_summaries_from_conversations([child_row], parent.id, store)
+    assert summary.current_task_status == "completed"

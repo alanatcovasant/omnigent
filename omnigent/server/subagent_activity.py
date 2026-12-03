@@ -338,14 +338,17 @@ async def record_subagent_activity(
 
                     # The parent's result can land after the child's quiet row was published.
                     _publish_child_status_to_parent(child.id, None)
-                    await record_subagent_activity(
-                        child.id,
-                        "returned",
-                        store,
-                        parent_id=parent_id,
-                        turn_id=child.labels.get("omnigent.claude_native.tool_use_id") or child.id,
-                        status=completion_status,
-                    )
+                # The notice append is attempted even when the label was
+                # already there: it is idempotent, so a discovery retry also
+                # repairs a notice whose original write failed.
+                await record_subagent_activity(
+                    child.id,
+                    "returned",
+                    store,
+                    parent_id=parent_id,
+                    turn_id=child.labels.get("omnigent.claude_native.tool_use_id") or child.id,
+                    status=completion_status,
+                )
     except Exception:  # display metadata must not interrupt child delivery
         _logger.warning("Could not record subagent activity for %s", child_id, exc_info=True)
 
@@ -431,7 +434,10 @@ async def _record_claude_subagent_return(
 
             # The label, not the return record below, carries the run's
             # completion: queue fresh labels with the running edges' ordered
-            # worker, and let a replay only repair an absent label.
+            # worker, and let a replay only repair an absent label. The record
+            # append is attempted on every delivery either way — it is
+            # idempotent, so a replay also repairs a notice whose original
+            # write failed.
             label = _result_status_label(item.id, status)
             if getattr(item, "deduplicated", False):
                 filled = await asyncio.to_thread(
@@ -441,8 +447,8 @@ async def _record_claude_subagent_return(
                     expected=None,
                     value=label,
                 )
-                if not filled:
-                    continue
+                if filled:
+                    _publish_child_status_to_parent(child.id, None)
             else:
                 await asyncio.wrap_future(
                     session_live_state.submit(
@@ -452,7 +458,7 @@ async def _record_claude_subagent_return(
                         {_RESULT_STATUS_LABEL_KEY: label},
                     )
                 )
-            _publish_child_status_to_parent(child.id, None)
+                _publish_child_status_to_parent(child.id, None)
             await record_subagent_activity(
                 child.id,
                 "returned",
