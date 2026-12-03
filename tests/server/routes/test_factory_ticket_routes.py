@@ -12,7 +12,7 @@ import httpx
 import pytest
 import pytest_asyncio
 
-from omnigent.factory import tickets
+from omnigent.factory import ticket_store, tickets
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from tests._helpers.statements import recorded_statements
 from tests.server.routes.test_factory_routes import (
@@ -332,3 +332,105 @@ async def test_storage_failures_distinguish_damage_from_retryable_outages(
     )
     assert response.headers.get("retry-after") == ("1" if unavailable else None)
     assert "private" not in response.text and "private" not in caplog.text
+
+
+async def test_filtered_reads_page_lanes_and_counts_through_their_routes(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, project_id, board = board
+    settings = _ok(await client.get(f"/v1/projects/{project_id}/factory", headers=AS_ALICE))
+    # This server filters and groups by every field it compares exactly.
+    assert settings["ticket_filters"] is True
+    assert settings["ticket_filter_groups"] == ["owner", "assignee", "kind"]
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            ticket_store.SqlAlchemyProjectTicketStore,
+            "owner_comparisons_exact",
+            lambda self: False,
+        )
+        inexact = _ok(await client.get(f"/v1/projects/{project_id}/factory", headers=AS_ALICE))
+        assert inexact["ticket_filter_groups"] == ["assignee", "kind"]
+        for path, params in (
+            ("", [("owner", ALICE)]),
+            ("/lanes", [("group", "owner")]),
+            ("/counts", [("group", "owner"), ("value", ALICE)]),
+        ):
+            refused = await client.get(board + path, params=params, headers=AS_ALICE)
+            assert refused.status_code == 409 and "owner" in refused.text, path
+        # Assignee and kind compare exactly everywhere, so they still answer.
+        for path, params in (
+            ("", [("kind", "bug")]),
+            ("/lanes", [("group", "assignee")]),
+            ("/counts", [("group", "kind"), ("value", "bug")]),
+        ):
+            assert (
+                await client.get(board + path, params=params, headers=AS_ALICE)
+            ).status_code == 200
+    for kind in ("bug", "bug", "customer note"):
+        labels = [{"key": "kind", "value": kind}]
+        _ok(await client.post(board, json={"title": kind, "labels": labels}, headers=AS_ALICE))
+
+    first = _ok(await client.get(board, params={"kind": "bug", "limit": 1}, headers=AS_ALICE))
+    cursor = first["next_cursor"]
+    rest = _ok(await client.get(board, params={"kind": "bug", "after": cursor}, headers=AS_ALICE))
+    assert len(first["data"] + rest["data"]) == 2 and rest["next_cursor"] is None
+    other = await client.get(board, params={"kind": "", "after": cursor}, headers=AS_ALICE)
+    assert other.status_code == 400 and "different filter" in other.text
+    nul = await client.get(board, params={"owner": "a\x00b"}, headers=AS_ALICE)
+    assert nul.status_code == 400 and "not a user id" in nul.text
+    # The sub-paths aren't read as ticket ids, and repeated values reach the service.
+    lanes = _ok(await client.get(f"{board}/lanes", params={"group": "kind"}, headers=AS_ALICE))
+    assert lanes["lanes"] == [{"value": "bug", "name": "bug"}, {"value": "", "no_value": True}]
+    assert lanes["has_more"] is False and lanes["next_cursor"] is None
+    stale = await client.get(
+        f"{board}/lanes", params={"group": "owner", "after": "l1.kind.YnVn"}, headers=AS_ALICE
+    )
+    assert stale.status_code == 400 and "different group" in stale.text
+    # Omitted is no filter, present but empty is "no kind", and "none" is a kind id.
+    for params, titles in (
+        ({}, ["bug", "bug", "customer note"]),
+        ({"kind": ""}, ["customer note"]),
+        ({"kind": "none"}, []),
+    ):
+        listed = _ok(await client.get(board, params=params, headers=AS_ALICE))["data"]
+        assert sorted(ticket["title"] for ticket in listed) == titles, params
+    counts = _ok(
+        await client.get(
+            f"{board}/counts",
+            params=[("group", "kind"), ("value", "bug"), ("value", "")],
+            headers=AS_ALICE,
+        )
+    )
+    assert [lane["value"] for lane in counts["lanes"]] == ["bug", ""]
+    assert counts["lanes"][0]["stages"][0] == {"id": "open", "count": 2, "more": False}
+    for path, params in (
+        ("lanes", [("group", "stage")]),
+        ("counts", [("group", "kind")]),
+        ("counts", [("group", "kind"), *[("value", f"k{n}") for n in range(9)]]),
+    ):
+        refused = await client.get(f"{board}/{path}", params=params, headers=AS_ALICE)
+        assert refused.status_code == 422, (path, params)
+    # A viewer reads the lanes; without a share the board doesn't exist.
+    assert (await client.get(f"{board}/lanes?group=kind", headers=AS_BOB)).status_code == 404
+    _share(db_uri, project_id, LEVEL_READ)
+    assert (await client.get(f"{board}/lanes?group=kind", headers=AS_BOB)).status_code == 200
+    # One lane a page: next_cursor round-trips through the query string to the last page.
+    labels = [{"key": "kind", "value": "ux"}]
+    _ok(await client.post(board, json={"title": "ux", "labels": labels}, headers=AS_ALICE))
+    with monkeypatch.context() as patch:
+        patch.setattr(ticket_store, "FILTER_LANES_MAX", 1)
+        first = _ok(await client.get(f"{board}/lanes", params={"group": "kind"}, headers=AS_ALICE))
+        last = _ok(
+            await client.get(
+                f"{board}/lanes",
+                params={"group": "kind", "after": first["next_cursor"]},
+                headers=AS_ALICE,
+            )
+        )
+    assert first["lanes"] == [{"value": "bug", "name": "bug"}] and first["has_more"] is True
+    assert last["lanes"] == [{"value": "ux", "name": "ux"}, {"value": "", "no_value": True}]
+    assert last["next_cursor"] is None
+    too_long = await client.get(
+        f"{board}/lanes", params={"group": "kind", "after": "x" * 1401}, headers=AS_ALICE
+    )
+    assert too_long.status_code == 422

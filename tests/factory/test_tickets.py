@@ -12,18 +12,23 @@ from typing import Any
 import pytest
 from sqlalchemy import select
 
-from omnigent.db.db_models import SqlProjectTicket
+from omnigent.db.db_models import SqlProject, SqlProjectTicket
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import project_settings, ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.ticket_kinds import DEFAULT_KINDS, project_kind_names
 from omnigent.factory.ticket_store import EventActor
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
-from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.stores.project_store.sqlalchemy_store import (
+    SqlAlchemyProjectStore,
+    encode_config,
+    project_entity,
+)
 
 OWNER = "owner@example.com"
 PEER = "peer@example.com"
@@ -1294,3 +1299,215 @@ def test_kind_labels_preserved_and_only_listed_ids_projected(
         )
         expected = "bug" if kind == "bug" else None
         assert dict(rows.all()) == {created["id"]: expected, ticket: expected}
+
+
+def _reread(db_uri: str, project: Project) -> Project:
+    """*project* as the next request reads it."""
+    current = SqlAlchemyProjectStore(db_uri).get(project.id, user_id=OWNER)
+    assert current is not None
+    return current
+
+
+def _newest_ids(listed: list[dict[str, Any]]) -> list[str]:
+    ordered = sorted(listed, key=lambda ticket: (ticket["created_at"], ticket["id"]), reverse=True)
+    return [ticket["id"] for ticket in ordered]
+
+
+def test_filters_page_newest_first_and_bind_their_cursors(
+    db_uri: str, factory: FactoryRuntime, project: Project
+) -> None:
+    filed = [
+        tickets.create_ticket(
+            factory, _as(project), title=kind, labels=[{"key": "kind", "value": kind}], **stage
+        )
+        for kind, stage in (("bug", {}), ("bug", {"stage_id": "review"}), ("bug", {}), ("ux", {}))
+    ]
+    reads: list[Callable[[FactoryCaller], object]] = [
+        lambda caller: tickets.list_tickets(factory, caller, kind="bug"),
+        lambda caller: tickets.ticket_lanes(factory, caller, "kind"),
+        lambda caller: tickets.ticket_counts(factory, caller, "kind", ["bug"]),
+    ]
+    for read in reads:
+        # Filtered reads need a signed-in reader, like every board read.
+        _refused(lambda read=read: read(FactoryCaller(None, project, LEVEL_MANAGE)))
+    assert len(tickets.list_tickets(factory, _as(project, LEVEL_READ))["data"]) == 4
+
+    # Name one listed kind; the other is a legacy string, shown by its id.
+    with factory.tickets._session_immediate("name_a_kind") as session:
+        row = session.get(SqlProject, (0, project.id))
+        config = project_entity(row).config
+        config["factory"]["kinds"] = [{"id": "bug", "name": "Bug"}, "ux"]
+        row.config = encode_config(config)
+    caller = _as(_reread(db_uri, project), LEVEL_READ)
+    first = tickets.list_tickets(factory, caller, kind="bug", limit=2)
+    rest = tickets.list_tickets(factory, caller, kind="bug", after=first["next_cursor"], limit=2)
+    assert rest["next_cursor"] is None
+    assert [ticket["id"] for ticket in first["data"] + rest["data"]] == _newest_ids(filed[:3])
+    in_review = tickets.list_tickets(factory, caller, kind="bug", stage_id="review")["data"]
+    assert [ticket["id"] for ticket in in_review] == [filed[1]["id"]]
+    # A cursor resumes only the filter and stage it came from.
+    unfiltered = tickets.list_tickets(factory, caller, limit=1)["next_cursor"]
+    for mismatched in (
+        {"kind": "ux"},
+        {"kind": "bug", "stage_id": "open"},
+        {"owner": OWNER},
+        {},
+    ):
+        message = _refused(
+            lambda mismatched=mismatched: tickets.list_tickets(
+                factory, caller, after=first["next_cursor"], **mismatched
+            ),
+            ErrorCode.INVALID_INPUT,
+        ).message
+        assert "different filter" in message
+    for refused in (
+        {"kind": "bug", "after": unfiltered},
+        {"kind": "bug", "owner": OWNER},
+        {"kind": "Bug"},
+        {"assignee": "Builder"},
+        # The completed_since scan reads unfiltered tickets, so it takes no filter.
+        {"kind": "bug", "completed_since": 0},
+        {"owner": "", "completed_since": 0},
+    ):
+        _refused(
+            lambda refused=refused: tickets.list_tickets(factory, caller, **refused),
+            ErrorCode.INVALID_INPUT,
+        )
+    lanes = tickets.ticket_lanes(factory, caller, "kind")
+    assert lanes == {
+        "group": "kind",
+        "lanes": [{"value": "bug", "name": "Bug"}, {"value": "ux", "name": "ux"}],
+        "has_more": False,
+        "next_cursor": None,
+    }
+
+
+def test_kind_names_come_from_the_project_list() -> None:
+    kinds = [
+        {"id": "bug", "name": "Bug"},
+        "ux",
+        {"id": "Bad", "name": "Not an id"},
+        {"id": "bug", "name": "Later duplicate"},
+        {"id": "ops", "name": "   "},
+        {"id": "fix"},
+        {"id": "fix", "name": "  Fix  "},
+    ]
+    names = project_kind_names({"factory": {"kinds": kinds}})
+    # Names are trimmed; the first non-blank name for an id wins, else the id shows.
+    assert names == {"bug": "Bug", "ux": "ux", "ops": "ops", "fix": "Fix"}
+    assert list(names) == ["bug", "ux", "ops", "fix"]
+    assert project_kind_names({}) == {kind: kind for kind in DEFAULT_KINDS}
+
+
+def test_owner_filters_wait_for_exact_comparisons(
+    factory: FactoryRuntime, project: Project, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tickets.create_ticket(
+        factory, _as(project), title="t", labels=[{"key": "kind", "value": "bug"}]
+    )
+    caller = _as(project, LEVEL_READ)
+    monkeypatch.setattr(factory.tickets, "owner_comparisons_exact", lambda: False)
+    owner_reads: list[Callable[[], object]] = [
+        lambda: tickets.list_tickets(factory, caller, owner=OWNER),
+        lambda: tickets.ticket_lanes(factory, caller, "owner"),
+        lambda: tickets.ticket_counts(factory, caller, "owner", [OWNER]),
+    ]
+    for read in owner_reads:
+        assert "owner" in _refused(read, ErrorCode.CONFLICT).message
+    # Assignee and kind compare exactly everywhere, so they keep working.
+    assert len(tickets.list_tickets(factory, caller, kind="bug")["data"]) == 1
+    assert tickets.ticket_lanes(factory, caller, "assignee")["lanes"]
+    monkeypatch.setattr(factory.tickets, "owner_comparisons_exact", lambda: True)
+    assert len(tickets.list_tickets(factory, caller, owner=OWNER)["data"]) == 1
+
+
+def test_role_lanes_and_counts_follow_the_role_id(
+    db_uri: str, factory: FactoryRuntime, project: Project, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = _as(project)
+    builder = factory.identities.create_identity(project.id, actor_user_id=OWNER, name="Builder")
+    reviewer = factory.identities.create_identity(project.id, actor_user_id=OWNER, name="Reviewer")
+    filed: dict[str, list[str]] = {}
+    for assignee in ("Builder", "Builder", "Reviewer", "pat@example.com", None):
+        labels = [{"key": "assignee", "value": assignee}] if assignee else []
+        ticket = tickets.create_ticket(factory, owner, title="t", labels=labels)
+        filed.setdefault(assignee or "", []).append(ticket["id"])
+    factory.identities.update_identity(
+        project.id, builder.id, actor_user_id=OWNER, name="Code Builder"
+    )
+    retired = factory.settings.set_retired(
+        project.id,
+        reviewer.id,
+        actor_user_id=OWNER,
+        retirement={"retired_at": 1, "reason": "Done"},
+    )
+    assert retired is not None
+    caller = _as(retired, LEVEL_READ)
+
+    # A renamed role keeps its lane and tickets; a retired one is marked, not dropped.
+    roles = sorted(
+        [
+            {"value": builder.id, "name": "Code Builder"},
+            {"value": reviewer.id, "name": "Reviewer", "retired": True},
+        ],
+        key=lambda lane: lane["value"],
+    )
+    lanes = tickets.ticket_lanes(factory, caller, "assignee")
+    nobody = {"value": "", "no_value": True}
+    assert lanes == {
+        "group": "assignee",
+        "lanes": [*roles, nobody],
+        "has_more": False,
+        "next_cursor": None,
+    }
+    # One lane a page: the cursor resumes its group, and the last page holds "no role".
+    with monkeypatch.context() as patch:
+        patch.setattr(ticket_store, "FILTER_LANES_MAX", 1)
+        first = tickets.ticket_lanes(factory, caller, "assignee")
+        assert first["lanes"] == roles[:1] and first["has_more"]
+        second = tickets.ticket_lanes(factory, caller, "assignee", after=first["next_cursor"])
+        assert second["lanes"] == [*roles[1:], nobody] and second["next_cursor"] is None
+        refused = [
+            ("kind", first["next_cursor"]),
+            # Stray characters a decoder would skip don't make another valid cursor.
+            ("assignee", first["next_cursor"] + "!!!!"),
+            ("assignee", "l1.assignee.!!"),
+            ("assignee", "x"),
+        ]
+        for group, cursor in refused:
+            _refused(
+                lambda group=group, cursor=cursor: tickets.ticket_lanes(
+                    factory, caller, group, after=cursor
+                ),
+                ErrorCode.INVALID_INPUT,
+            )
+
+    def listed(assignee: str) -> set[str]:
+        return {
+            ticket["id"]
+            for ticket in tickets.list_tickets(factory, caller, assignee=assignee)["data"]
+        }
+
+    assert listed(builder.id) == set(filed["Builder"])
+    assert listed(str(uuid.UUID(reviewer.id))) == set(filed["Reviewer"])
+    # People and unassigned tickets hold no role.
+    assert listed("") == {*filed["pat@example.com"], *filed[""]}
+
+    monkeypatch.setattr(tickets, "FILTER_COUNT_MAX", 1)
+    counts = tickets.ticket_counts(factory, caller, "assignee", [builder.id, reviewer.id, ""])
+    assert [lane["stages"][0] for lane in counts["lanes"]] == [
+        {"id": "open", "count": 1, "more": True},
+        {"id": "open", "count": 1, "more": False},
+        {"id": "open", "count": 1, "more": True},
+    ]
+    stage_ids = [stage["id"] for stage in counts["lanes"][0]["stages"]]
+    assert stage_ids == ["open", "in_progress", "review", "done"]
+    for values in ([], [uuid.uuid4().hex for _ in range(9)]):
+        _refused(
+            lambda values=values: tickets.ticket_counts(factory, caller, "assignee", values),
+            ErrorCode.INVALID_INPUT,
+        )
+
+    factory.identities.delete_identity(project.id, builder.id, actor_user_id=OWNER)
+    removed = tickets.ticket_lanes(factory, caller, "assignee")["lanes"]
+    assert {"value": builder.id, "name": "Removed role", "removed": True} in removed
