@@ -1256,3 +1256,26 @@ def test_redaction_preserves_the_recipient_at_the_question_length_limit(
     assert updated["ask"]["responders"] == [PEER]
     assert "token=x" not in _stored(factory, project, updated["id"])
     assert "token=[REDACTED]" in updated["ask"]["question"]
+
+
+@pytest.mark.parametrize("kind", ["off_list_id", "private prose", "Bug", "a" * 65, ""])
+def test_new_kind_labels_must_be_project_listed_ids(
+    factory: FactoryRuntime, project: Project, kind: str
+) -> None:
+    caller = _as(project)
+    label = {"key": "kind", "value": kind}
+    _refused(
+        lambda: tickets.create_ticket(factory, caller, title="Work", labels=[label]),
+        ErrorCode.INVALID_INPUT,
+    )
+    ticket = _file(factory, project)
+    _refused(
+        lambda: tickets.update_ticket(factory, caller, ticket, add_labels=[label]),
+        ErrorCode.INVALID_INPUT,
+    )
+    # Old binaries could write arbitrary labels. An unrelated edit keeps them.
+    factory.tickets.update_ticket(
+        project.id, ticket, actor=EventActor(user_id=OWNER), labels=[label]
+    )
+    result = tickets.update_ticket(factory, caller, ticket, title="Retitled")
+    assert result["labels"] == [label]
