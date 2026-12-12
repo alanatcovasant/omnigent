@@ -42,6 +42,10 @@ from omnigent.inner.executor import (
     ExecutorConfig,
     ExecutorError,
     TextChunk,
+    ToolCallComplete,
+    ToolCallRequest,
+    ToolCallStatus,
+    TurnCancelled,
     TurnComplete,
 )
 from omnigent.inner.muse.msp_client import (
@@ -62,6 +66,8 @@ from omnigent.inner.muse.muse_executor import (
     MuseInputPart,
     MuseTextDelta,
     MuseTextInput,
+    MuseToolCall,
+    MuseTransportError,
     MuseTurnFinished,
 )
 from omnigent.inner.muse.omnigent_mcp import OmnigentMuseMcp
@@ -727,3 +733,777 @@ async def test_real_muse_serve_echo_round_trip(tmp_path: Path) -> None:
         assert events[-1].state == "completed"
     finally:
         await transport.close()
+
+
+# ---------------------------------------------------------------------------
+# Executor/content-validation and lifecycle edge coverage
+# ---------------------------------------------------------------------------
+
+
+def test_muse_redact_scrubs_env_credentials_and_key_shapes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.inner.muse.muse_executor import _redact
+
+    monkeypatch.setenv("META_API_KEY", "meta-secret-token-value")
+    text = "key is meta-secret-token-value and sk_live_0123456789abcd here"
+    redacted = _redact(text)
+    assert "meta-secret-token-value" not in redacted
+    assert "sk_live_0123456789abcd" not in redacted
+    assert "[REDACTED]" in redacted
+    # Short values are not treated as credentials.
+    monkeypatch.setenv("META_API_KEY", "short")
+    assert _redact("uses short fine") == "uses short fine"
+
+
+def test_muse_sanitize_filename_strips_paths_and_controls() -> None:
+    from omnigent.inner.muse.muse_executor import _sanitize_filename
+
+    assert _sanitize_filename("/etc/passwd") == "passwd"
+    assert _sanitize_filename("a\\b\\c.txt") == "c.txt"
+    assert _sanitize_filename(None) == "attachment"
+    assert _sanitize_filename("///") == "attachment"
+    assert _sanitize_filename("..") == "attachment"
+    assert _sanitize_filename('bad"name') == "bad_name"
+    assert _sanitize_filename("x" * 200) == "x" * 128
+    assert _sanitize_filename("nul\x00name") == "nulname"
+
+
+def test_muse_parse_base64_data_uri_validation() -> None:
+    from omnigent.inner.muse.muse_executor import _parse_base64_data_uri
+
+    def parse(uri: str, block: str = "input_file") -> None:
+        _parse_base64_data_uri(uri, block_type=block, max_bytes=64)
+
+    with pytest.raises(ValueError, match="base64 data URI"):
+        parse("https://example.com/x.png")
+    with pytest.raises(ValueError, match="missing ','"):
+        parse("data:image/png;base64")
+    with pytest.raises(ValueError, match="missing media type"):
+        parse("data:;,AA==")
+    with pytest.raises(ValueError, match="invalid media type"):
+        parse("data:BAD TYPE;base64,AA==")
+    with pytest.raises(ValueError, match="must be base64"):
+        parse("data:image/png,AA==")
+    with pytest.raises(ValueError, match="data is empty"):
+        parse("data:image/png;base64,   ")
+    with pytest.raises(ValueError, match="exceeds the 64 byte limit"):
+        parse("data:text/plain;base64," + "QUJD" * 40)
+    with pytest.raises(ValueError, match="invalid base64"):
+        parse("data:text/plain;base64,!!!notb64!!!")
+    media_type, raw, encoded = _parse_base64_data_uri(
+        "data:text/plain;base64,aGVsbG8=", block_type="input_file", max_bytes=64
+    )
+    assert media_type == "text/plain"
+    assert raw == b"hello"
+    assert encoded == "aGVsbG8="
+
+
+def test_muse_translate_content_blocks_rejects_malformed() -> None:
+    executor = MuseExecutor(lambda: _FakeMuseTransport())
+    translate = executor._translate_content_blocks
+
+    with pytest.raises(ValueError, match="string or list"):
+        translate(42, attachment_budget=[0])
+    with pytest.raises(ValueError, match="must be an object"):
+        translate(["not-a-dict"], attachment_budget=[0])
+    with pytest.raises(ValueError, match="'text' must be a string"):
+        translate([{"type": "input_text", "text": 5}], attachment_budget=[0])
+    with pytest.raises(ValueError, match="missing a resolved 'image_url'"):
+        translate([{"type": "input_image"}], attachment_budget=[0])
+    with pytest.raises(ValueError, match="missing a resolved 'file_data'"):
+        translate([{"type": "input_file"}], attachment_budget=[0])
+    with pytest.raises(ValueError, match="Unsupported image media type"):
+        translate(
+            [{"type": "input_image", "image_url": "data:image/bmp;base64,AA=="}],
+            attachment_budget=[0],
+        )
+    with pytest.raises(ValueError, match="NUL bytes"):
+        translate(
+            [{"type": "input_file", "file_data": "data:text/plain;base64,AABi"}],
+            attachment_budget=[0],
+        )
+    with pytest.raises(ValueError, match="not valid UTF-8"):
+        translate(
+            [{"type": "input_file", "file_data": "data:text/plain;base64,/w=="}],
+            attachment_budget=[0],
+        )
+    with pytest.raises(ValueError, match="Unsupported file media type"):
+        translate(
+            [{"type": "input_file", "file_data": "data:application/pdf;base64,AA=="}],
+            attachment_budget=[0],
+        )
+    with pytest.raises(ValueError, match="Unsupported Muse attachment"):
+        translate([{"type": "input_audio"}], attachment_budget=[0])
+    with pytest.raises(ValueError, match="unknown"):
+        translate([{"notype": True}], attachment_budget=[0])
+    # Empty content translates to a single empty text part.
+    assert translate([], attachment_budget=[0]) == [MuseTextInput("")]
+
+
+def test_muse_attachment_budget_overflow() -> None:
+    from omnigent.inner.muse.muse_executor import (
+        MAX_TOTAL_ATTACHMENT_BYTES,
+        _ContentValidationError,
+    )
+
+    with pytest.raises(_ContentValidationError, match="per-turn limit"):
+        MuseExecutor._consume_attachment_budget([MAX_TOTAL_ATTACHMENT_BYTES], 1)
+
+
+def test_muse_static_part_helpers() -> None:
+    executor = MuseExecutor(lambda: _FakeMuseTransport())
+
+    assert executor._latest_user_index([{"role": "assistant", "content": "a"}]) is None
+    assert (
+        executor._latest_user_index(
+            [{"role": "user", "content": "u"}, {"role": "assistant", "content": "a"}]
+        )
+        == 0
+    )
+    assert executor._latest_user_parts(
+        [{"role": "nope"}, {"role": "assistant", "content": "a"}]
+    ) == [MuseTextInput("")]
+
+    assert executor._prepend_system_prompt([MuseTextInput("u")], "") == [MuseTextInput("u")]
+    assert executor._prepend_system_prompt([MuseTextInput("")], "sys") == [MuseTextInput("sys")]
+    assert executor._prepend_system_prompt([MuseImageInput("image/png", "AA==")], "sys") == [
+        MuseTextInput("sys"),
+        MuseImageInput("image/png", "AA=="),
+    ]
+
+    assert executor._arguments({"a": 1}) == {"a": 1}
+    assert executor._arguments('{"b": 2}') == {"b": 2}
+    assert executor._arguments("[1,2]") == {"value": [1, 2]}
+    assert executor._arguments("not json") == {"raw": "not json"}
+    assert executor._arguments(7) == {"value": 7}
+    assert executor._arguments(None) == {}
+
+
+def test_muse_usage_and_choice_helpers() -> None:
+    assert MuseExecutor._usage({}) is None
+    assert MuseExecutor._usage({"inputTokens": 3, "outputTokens": 4}) == {
+        "input_tokens": 3,
+        "output_tokens": 4,
+        "total_tokens": 7,
+    }
+    usage = MuseExecutor._usage({"cachedTokens": 5, "reasoningTokens": 6, "inputTokens": True})
+    assert usage == {"cache_read_input_tokens": 5, "reasoning_tokens": 6}
+
+    choices = (
+        MuseApprovalChoice("a", "A", "allow", "session"),
+        MuseApprovalChoice("b", "B", "allow", "once"),
+        MuseApprovalChoice("c", "C", "deny", "once"),
+    )
+    assert MuseExecutor._choice(choices, "allow").choice_id == "b"
+    assert MuseExecutor._choice(choices, "deny").choice_id == "c"
+    assert MuseExecutor._choice(choices, "other") is None
+
+
+def test_muse_format_auth_error_variants() -> None:
+    executor = MuseExecutor(lambda: _FakeMuseTransport())
+    assert executor._format_auth_error("other") is None
+    executor._provider = "meta"
+    assert "muse login" in executor._format_auth_error("authRequired")
+    executor = MuseExecutor(lambda: _FakeMuseTransport(), provider="echo")
+    assert "no credentials" in executor._format_auth_error("authRequired")
+    executor = MuseExecutor(lambda: _FakeMuseTransport())
+    assert "credentials" in executor._format_auth_error("authRequired")
+    executor._active_provider = "echo"
+    executor._provider = "meta"
+    assert "configured for meta" in executor._format_auth_error("authRequired")
+
+
+def test_muse_conversation_replay_parts() -> None:
+    png = base64.b64encode(b"img").decode()
+    parts = MuseExecutor._conversation_replay_parts(
+        [
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": [{"type": "input_text", "text": "answer"}]},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "look"},
+                    {"type": "input_image", "image_url": f"data:image/png;base64,{png}"},
+                ],
+            },
+            {"role": "skipped"},
+            "not-a-dict",
+        ],
+        "system rules",
+    )
+    text = parts[0].text
+    assert text.startswith("system rules")
+    assert "[image attachment #1: image/png]" in text
+    transcript = json.loads(text.rsplit("\n\n", 1)[-1])
+    assert [row["role"] for row in transcript] == ["user", "assistant", "user", "skipped"]
+    assert isinstance(parts[1], MuseImageInput)
+
+    with pytest.raises(ValueError, match="Cannot replay"):
+        MuseExecutor._conversation_replay_parts(
+            [{"role": "user", "content": [{"type": "input_audio"}]}], ""
+        )
+
+
+async def test_muse_executor_resolve_approval_no_transport() -> None:
+    executor = MuseExecutor(lambda: _FakeMuseTransport())
+    with pytest.raises(MuseTransportError, match="before transport startup"):
+        await executor._resolve_approval("s", MuseApprovalRequested("a-1", "shell", {}, ()))
+
+
+async def test_muse_executor_ask_user_fallback_order() -> None:
+    executor = MuseExecutor(lambda: _FakeMuseTransport())
+    executor._transport = _FakeMuseTransport()
+    choices = (
+        MuseApprovalChoice("a", "Allow", "allow", "once"),
+        MuseApprovalChoice("d", "Deny", "deny", "once"),
+    )
+    event = MuseApprovalRequested("a-1", "shell", {"command": "ls"}, choices)
+
+    # No handlers: fail closed → deny.
+    picked = await executor._ask_user(event, {})
+    assert picked is not None and picked.choice_id == "d"
+
+    # Boolean elicitation handler.
+    executor._elicitation_handler = lambda name, args: _async_return(True)
+    picked = await executor._ask_user(event, {})
+    assert picked is not None and picked.choice_id == "a"
+    executor._elicitation_handler = lambda name, args: _async_return(False)
+    picked = await executor._ask_user(event, {})
+    assert picked is not None and picked.choice_id == "d"
+
+    # Choice handler wins when labels are unique.
+    executor._elicitation_choice_handler = lambda name, args, labels: _async_return("Allow")
+    picked = await executor._ask_user(event, {})
+    assert picked is not None and picked.choice_id == "a"
+    executor._elicitation_choice_handler = lambda name, args, labels: _async_return("missing")
+    picked = await executor._ask_user(event, {})
+    assert picked is None
+
+
+async def _async_return(value: Any) -> Any:
+    return value
+
+
+async def test_muse_executor_resolve_approval_policy_failure_falls_back() -> None:
+    transport = _FakeMuseTransport()
+    executor = MuseExecutor(lambda: transport)
+    executor._transport = transport
+
+    async def bad_evaluator(phase: str, payload: dict[str, Any]) -> object:
+        raise RuntimeError("policy blew up")
+
+    executor._policy_evaluator = bad_evaluator
+    choices = (MuseApprovalChoice("d", "Deny", "deny", "once"),)
+    await executor._resolve_approval(
+        "sess-1", MuseApprovalRequested("a-1", "shell", "raw", choices)
+    )
+    assert transport.approval_decisions == [("sess-1", "a-1", "d")]
+
+    # No deny choice at all → hard failure.
+    executor._policy_evaluator = None
+    executor._elicitation_choice_handler = lambda name, args, labels: _async_return("missing")
+    with pytest.raises(MuseTransportError, match="no usable deny choice"):
+        await executor._resolve_approval(
+            "sess-1",
+            MuseApprovalRequested(
+                "a-2", "shell", {}, (MuseApprovalChoice("a", "Allow", "allow"),)
+            ),
+        )
+
+
+def test_muse_translate_tool_lifecycle_states() -> None:
+    executor = MuseExecutor(lambda: _FakeMuseTransport())
+
+    started = executor._translate_tool(MuseToolCall("c1", "shell", '{"command":"ls"}', "started"))
+    assert isinstance(started, ToolCallRequest)
+    assert started.metadata["call_id"] == "c1"
+    # Repeated in-progress updates do not duplicate the request.
+    assert executor._translate_tool(MuseToolCall("c1", "shell", {}, "inProgress")) is None
+
+    done = executor._translate_tool(
+        MuseToolCall("c1", "shell", {}, "completed", output="result", duration_ms=3.0)
+    )
+    assert isinstance(done, ToolCallComplete)
+    assert done.status == ToolCallStatus.SUCCESS
+    assert done.result == "result"
+
+    assert (
+        executor._translate_tool(MuseToolCall("c2", "t", {}, "rejected")).status
+        == ToolCallStatus.BLOCKED
+    )
+    assert (
+        executor._translate_tool(MuseToolCall("c3", "t", {}, "timedOut")).status
+        == ToolCallStatus.ERROR
+    )
+    assert (
+        executor._translate_tool(MuseToolCall("c4", "t", {}, "cancelled")).status
+        == ToolCallStatus.CANCELLED
+    )
+    assert executor._translate_tool(MuseToolCall("c5", "t", {}, "mystery")) is None
+
+
+async def test_muse_executor_run_turn_edge_paths() -> None:
+    # Invalid reasoning effort override → terminal error event.
+    executor = MuseExecutor(lambda: _FakeMuseTransport())
+    events = [
+        event
+        async for event in executor.run_turn(
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[],
+            system_prompt="",
+            config=ExecutorConfig(extra={"reasoning_effort": "bogus"}),
+        )
+    ]
+    assert len(events) == 1
+    assert isinstance(events[0], ExecutorError)
+    assert events[0].preserve_session is True
+
+    # Valid override flows to the transport.
+    transport = _FakeMuseTransport()
+    executor = MuseExecutor(lambda: transport)
+    recorded: list[str | None] = []
+
+    async def run_turn(
+        session_id: str, *, parts: Any, reasoning_effort: str | None
+    ) -> AsyncIterator[MuseEvent]:
+        recorded.append(reasoning_effort)
+        yield MuseTurnFinished("t-1", "completed")
+
+    transport.run_turn = run_turn  # type: ignore[method-assign]
+    events = [
+        event
+        async for event in executor.run_turn(
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[],
+            system_prompt="",
+            config=ExecutorConfig(extra={"reasoning_effort": "high"}),
+        )
+    ]
+    assert recorded == ["high"]
+    assert isinstance(events[-1], TurnComplete)
+
+
+async def test_muse_executor_model_switch_blocked_during_turn() -> None:
+    transport = _FakeMuseTransport()
+    executor = MuseExecutor(lambda: transport, model="muse-spark")
+    executor._transport = transport
+    executor._session_id = "sess-1"
+    executor._turn_in_progress = True
+
+    events = [
+        event
+        async for event in executor.run_turn(
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[],
+            system_prompt="",
+            config=ExecutorConfig(model="muse-glimmer"),
+        )
+    ]
+    assert len(events) == 1
+    assert isinstance(events[0], ExecutorError)
+    assert "while a turn is active" in events[0].message
+
+
+async def test_muse_executor_terminal_states() -> None:
+    # Cancelled turn → TurnCancelled.
+    transport = _FakeMuseTransport([MuseTurnFinished("t-1", "cancelled", error="stop")])
+    executor = MuseExecutor(lambda: transport)
+    events = [
+        event
+        async for event in executor.run_turn(
+            messages=[{"role": "user", "content": "hi"}], tools=[], system_prompt=""
+        )
+    ]
+    assert isinstance(events[0], TurnCancelled)
+
+    # authRequired failure → non-retryable ExecutorError with provider hint.
+    transport = _FakeMuseTransport([MuseTurnFinished("t-1", "failed", error_kind="authRequired")])
+    executor = MuseExecutor(lambda: transport, provider="echo")
+    events = [
+        event
+        async for event in executor.run_turn(
+            messages=[{"role": "user", "content": "hi"}], tools=[], system_prompt=""
+        )
+    ]
+    assert isinstance(events[-1], ExecutorError)
+    assert events[-1].retryable is False
+    assert "no credentials" in events[-1].message
+
+    # Stream ends without terminal event → error.
+    transport = _FakeMuseTransport([MuseTextDelta("partial")])
+    executor = MuseExecutor(lambda: transport)
+    events = [
+        event
+        async for event in executor.run_turn(
+            messages=[{"role": "user", "content": "hi"}], tools=[], system_prompt=""
+        )
+    ]
+    assert isinstance(events[-1], ExecutorError)
+    assert "without a terminal turn event" in events[-1].message
+
+
+async def test_muse_executor_transport_error_paths() -> None:
+    class DeadTransport(_FakeMuseTransport):
+        async def run_turn(self, *args: Any, **kwargs: Any) -> AsyncIterator[MuseEvent]:
+            raise MuseTransportError("host died", transport_dead=True, retryable=True)
+            yield  # pragma: no cover
+
+    transport = DeadTransport()
+    executor = MuseExecutor(lambda: transport)
+    events = [
+        event
+        async for event in executor.run_turn(
+            messages=[{"role": "user", "content": "hi"}], tools=[], system_prompt=""
+        )
+    ]
+    assert isinstance(events[-1], ExecutorError)
+    assert events[-1].retryable is True
+    assert executor._session_id is None
+    assert transport.closed is True
+
+    class FlakyTransport(_FakeMuseTransport):
+        async def run_turn(self, *args: Any, **kwargs: Any) -> AsyncIterator[MuseEvent]:
+            raise RuntimeError("unexpected")
+            yield  # pragma: no cover
+
+    executor = MuseExecutor(lambda: FlakyTransport())
+    events = [
+        event
+        async for event in executor.run_turn(
+            messages=[{"role": "user", "content": "hi"}], tools=[], system_prompt=""
+        )
+    ]
+    assert isinstance(events[-1], ExecutorError)
+    assert "Muse turn failed" in events[-1].message
+
+
+async def test_muse_executor_session_start_failure() -> None:
+    class FailingTransport(_FakeMuseTransport):
+        async def start_session(self, **kwargs: Any) -> str:
+            raise RuntimeError("cannot spawn")
+
+    transport = FailingTransport()
+    executor = MuseExecutor(lambda: transport)
+    events = [
+        event
+        async for event in executor.run_turn(
+            messages=[{"role": "user", "content": "hi"}], tools=[], system_prompt=""
+        )
+    ]
+    assert isinstance(events[-1], ExecutorError)
+    assert "Muse startup failed" in events[-1].message
+    assert transport.closed is True
+
+
+async def test_muse_executor_replays_history_after_transport_loss() -> None:
+    transport = _FakeMuseTransport()
+    executor = MuseExecutor(lambda: transport)
+    executor._needs_replay = True
+    events = [
+        event
+        async for event in executor.run_turn(
+            messages=[
+                {"role": "user", "content": "earlier question"},
+                {"role": "assistant", "content": "earlier answer"},
+                {"role": "user", "content": "latest"},
+            ],
+            tools=[],
+            system_prompt="sys",
+        )
+    ]
+    assert isinstance(events[-1], TurnComplete)
+    parts = transport.turns[0]
+    assert "restarted after its transport was lost" in parts[0].text
+    transcript = json.loads(parts[0].text.rsplit("\n\n", 1)[-1])
+    assert len(transcript) == 3
+
+
+async def test_muse_executor_enqueue_and_interrupt_edges() -> None:
+    transport = _FakeMuseTransport()
+    executor = MuseExecutor(lambda: transport)
+    # Nothing active → both return False.
+    assert await executor.enqueue_session_message("k", "hi") is False
+    assert await executor.interrupt_session("k") is False
+
+    executor._transport = transport
+    executor._session_id = "sess-1"
+    executor._active_turn_id = "turn-1"
+    # Unforwardable content → False without steering.
+    assert await executor.enqueue_session_message("k", [{"type": "input_audio"}]) is False
+
+    class SteerDead(_FakeMuseTransport):
+        async def steer_turn(self, *args: Any, **kwargs: Any) -> bool:
+            raise MuseTransportError("dead", transport_dead=True)
+
+        async def interrupt_turn(self, *args: Any, **kwargs: Any) -> bool:
+            raise RuntimeError("gone")
+
+    dead = SteerDead()
+    executor._transport = dead
+    assert await executor.enqueue_session_message("k", "steer me") is False
+    assert dead.closed is True
+    executor._transport = dead
+    executor._session_id = "sess-1"
+    executor._active_turn_id = "turn-1"
+    assert await executor.interrupt_session("k") is False
+
+
+async def test_muse_executor_close_and_noop_close_session() -> None:
+    transport = _FakeMuseTransport()
+    executor = MuseExecutor(lambda: transport)
+    await executor.close_session("anything")  # no-op, must not raise
+    executor._transport = transport
+    executor._session_id = "sess-1"
+    await executor.close()
+    await executor.close()  # idempotent
+    assert transport.closed is True
+    assert executor._session_id is None
+    with pytest.raises(MuseTransportError, match="closed"):
+        await executor._ensure_session(None)
+
+
+async def test_muse_executor_capability_flags() -> None:
+    executor = MuseExecutor(lambda: _FakeMuseTransport())
+    assert executor.supports_streaming() is True
+    assert executor.supports_tool_calling() is True
+    assert executor.handles_tools_internally() is True
+    assert executor.supports_live_message_queue() is True
+
+
+# ---------------------------------------------------------------------------
+# muse_harness spawn-env and executor construction
+# ---------------------------------------------------------------------------
+
+
+def test_muse_passthrough_names_validation() -> None:
+    from omnigent.inner.muse_harness import _passthrough_names
+
+    assert _passthrough_names(None) == ()
+    assert _passthrough_names(["A_B", "C"]) == ("A_B", "C")
+    with pytest.raises(TypeError, match="must be a list"):
+        _passthrough_names("A_B")
+    with pytest.raises(ValueError, match="invalid environment-variable"):
+        _passthrough_names(["ok", "bad name"])
+
+
+def test_build_muse_spawn_env_respects_ambient_and_edges(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.inner.muse_harness import build_muse_spawn_env
+
+    for var in (
+        "HARNESS_MUSE_MODEL",
+        "HARNESS_MUSE_CWD",
+        "HARNESS_MUSE_OS_ENV",
+        "HARNESS_MUSE_ENV_PASSTHROUGH",
+        "OMNIGENT_MUSE_PATH",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    # Ambient env wins over spec values: the key is left out of the spawn
+    # env so the process-inherited value applies.
+    monkeypatch.setenv("HARNESS_MUSE_MODEL", "ambient-model")
+    spec = SimpleNamespace(
+        executor=SimpleNamespace(model="spec-model", config={}),
+        os_env=None,
+    )
+    assert "HARNESS_MUSE_MODEL" not in build_muse_spawn_env(spec)
+    # Spec without executor falls back to spec.model.
+    monkeypatch.delenv("HARNESS_MUSE_MODEL")
+    assert (
+        build_muse_spawn_env(SimpleNamespace(executor=None, model="top-model"))[
+            "HARNESS_MUSE_MODEL"
+        ]
+        == "top-model"
+    )
+
+
+def test_build_muse_executor_constructs_from_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.inner import muse_harness
+
+    for var in (
+        "HARNESS_MUSE_CWD",
+        "OMNIGENT_RUNNER_WORKSPACE",
+        "HARNESS_MUSE_APPROVAL_MODE",
+        "HARNESS_MUSE_PROVIDER",
+        "HARNESS_MUSE_REASONING_EFFORT",
+        "HARNESS_MUSE_TURN_IDLE_TIMEOUT",
+        "HARNESS_MUSE_OS_ENV",
+        "HARNESS_MUSE_ENV_PASSTHROUGH",
+        "HARNESS_MUSE_MODEL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HARNESS_MUSE_CWD", "/tmp/ws")
+    monkeypatch.setattr(muse_harness.MuseSandbox, "resolve", lambda *a, **k: None)
+    executor = muse_harness._build_muse_executor()
+    assert isinstance(executor, MuseExecutor)
+    assert executor._cwd == "/tmp/ws"
+    assert executor._provider is None
+
+
+def test_muse_native_harness_create_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.inner.muse_native_harness import _build_muse_native_executor, create_app
+
+    app = create_app()
+    assert app is not None
+    monkeypatch.setenv(BRIDGE_DIR_ENV_VAR, str(tmp_path))
+    assert isinstance(_build_muse_native_executor(), MuseNativeExecutor)
+
+
+def test_muse_native_executor_env_and_capability_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.inner.muse_native_executor import _bridge_dir_from_env
+
+    executor = MuseNativeExecutor(bridge_dir=tmp_path)
+    assert executor.supports_streaming() is False
+    assert executor.supports_live_message_queue() is True
+
+    monkeypatch.delenv(BRIDGE_DIR_ENV_VAR, raising=False)
+    with pytest.raises(RuntimeError, match="MUSE_NATIVE_BRIDGE_DIR"):
+        _bridge_dir_from_env()
+    monkeypatch.setenv(BRIDGE_DIR_ENV_VAR, "  ")
+    with pytest.raises(RuntimeError):
+        _bridge_dir_from_env()
+    monkeypatch.setenv(BRIDGE_DIR_ENV_VAR, str(tmp_path))
+    assert _bridge_dir_from_env() == tmp_path
+    assert MuseNativeExecutor()._bridge_dir == tmp_path
+
+
+async def test_muse_native_executor_failure_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("tmux gone")
+
+    monkeypatch.setattr("omnigent.inner.muse_native_executor.inject_user_message", boom)
+    monkeypatch.setattr("omnigent.inner.muse_native_executor.inject_interrupt", boom)
+    executor = MuseNativeExecutor(bridge_dir=tmp_path)
+
+    # No user text → error event.
+    events = [
+        event
+        async for event in executor.run_turn(
+            messages=[{"role": "assistant", "content": "a"}], tools=[], system_prompt=""
+        )
+    ]
+    assert len(events) == 1
+    assert isinstance(events[0], ExecutorError)
+
+    # Inject failure → ExecutorError and False returns.
+    events = [
+        event
+        async for event in executor.run_turn(
+            messages=[{"role": "user", "content": "hi"}], tools=[], system_prompt=""
+        )
+    ]
+    assert isinstance(events[0], ExecutorError)
+    assert await executor.enqueue_session_message("k", "steer") is False
+    assert await executor.interrupt_session("k") is False
+    # Empty steering content → False without calling inject.
+    assert await executor.enqueue_session_message("k", [{"type": "x"}]) is False
+
+
+def test_muse_native_executor_content_to_text(tmp_path: Path) -> None:
+    from omnigent.inner.muse_native_executor import _content_to_text, _latest_user_text
+
+    assert _content_to_text("plain", tmp_path) == "plain"
+    assert _content_to_text(None, tmp_path) == ""
+    assert _content_to_text([{"type": "input_text", "text": "hello"}], tmp_path) == "hello"
+    blocks = [
+        {"type": "input_text", "text": "see file"},
+        {"not": "dict"},
+        {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+    ]
+    text = _content_to_text(blocks, tmp_path)
+    assert "see file" in text
+    assert (
+        _latest_user_text(
+            [{"role": "assistant", "content": "a"}, {"role": "user", "content": "u"}],
+            tmp_path,
+        )
+        == "u"
+    )
+    assert _latest_user_text([{"role": "assistant", "content": "a"}], tmp_path) == ""
+
+
+# ---------------------------------------------------------------------------
+# omnigent_mcp edges
+# ---------------------------------------------------------------------------
+
+
+def test_omnigent_mcp_servers_conversion_filters() -> None:
+    from omnigent.inner.muse.omnigent_mcp import _to_msp_mcp_servers
+
+    servers = _to_msp_mcp_servers(
+        {
+            "mcpServers": {
+                "good": {
+                    "command": "relay",
+                    "args": ["--flag", 7],
+                    "env": {"A": 1},
+                },
+                "no_command": {"args": []},
+                "not_dict": "nope",
+                5: {"command": "x"},
+            }
+        }
+    )
+    assert list(servers) == ["good"]
+    assert servers["good"]["args"] == ["--flag", "7"]
+    assert servers["good"]["env"] == {"A": "1"}
+    assert _to_msp_mcp_servers({"mcpServers": "nope"}) == {}
+    assert _to_msp_mcp_servers({}) == {}
+
+
+def test_omnigent_mcp_disabled_and_not_ready(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bridge = OmnigentMuseMcp()
+    # Kill-switch: cached empty surface.
+    monkeypatch.setenv("OMNIGENT_MUSE_MCP", "0")
+    assert (
+        bridge.session_start_servers(
+            tools=[{"name": "t"}],
+            tool_executor=lambda n, a: None,
+            loop=None,
+        )
+        == {}
+    )
+    # Not ready (no executor / no tools): uncached, retried later.
+    monkeypatch.delenv("OMNIGENT_MUSE_MCP")
+    bridge2 = OmnigentMuseMcp()
+    assert (
+        bridge2.session_start_servers(tools=[{"name": "t"}], tool_executor=None, loop=None) == {}
+    )
+    assert bridge2._servers is None
+    assert (
+        bridge2.session_start_servers(tools=[], tool_executor=lambda n, a: None, loop=None) == {}
+    )
+    assert bridge2._servers is None
+
+
+async def test_omnigent_mcp_setup_failure_caches_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bridge = OmnigentMuseMcp()
+    monkeypatch.delenv("OMNIGENT_MUSE_MCP", raising=False)
+
+    import omnigent.harnesses.claude_native.bridge as claude_bridge_module
+
+    def boom(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("relay boom")
+
+    monkeypatch.setattr(claude_bridge_module, "prepare_acp_mcp_bridge_dir", boom)
+    servers = bridge.session_start_servers(
+        tools=[{"name": "t"}],
+        tool_executor=lambda n, a: None,
+        loop=asyncio.get_running_loop(),
+    )
+    assert servers == {}
+    assert bridge._servers == {}
+    # update_tools / close with no relay are no-ops.
+    bridge.update_tools([{"name": "t"}], lambda n, a: None)
+    bridge.close()
