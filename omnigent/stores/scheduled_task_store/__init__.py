@@ -52,6 +52,13 @@ def decode_mcp_services(raw: str | None) -> tuple[str, ...]:
 # the session, another session got there first, or the task changed under the run.
 AdoptOutcome = Literal["adopted", "taken", "stale"]
 
+# How :meth:`ScheduledTaskStore.record_event_run` resolved: a new pending run, an
+# occurrence already recorded, the task's per-minute cap reached, a task changed since
+# it was read, or a task no longer active with an event trigger.
+EventRunOutcome = Literal["recorded", "duplicate", "rate_limited", "stale", "inactive"]
+# Encoded trigger configs stay well below their column's 16,383 stored bytes once sealed.
+MAX_TRIGGER_CONFIG_CHARS = 12_000
+
 
 @dataclass(frozen=True)
 class AutomationFailure:
@@ -163,6 +170,7 @@ class ScheduledTaskStore(ABC):
         execution_target: str = "connected_host",
         state: str = "active",
         delegation_ref: str | None = None,
+        trigger_config: dict[str, Any] | None = None,
         first_run_at: int | None = None,
         kind: str = "automation",
         schedule_anchor: int | None = None,
@@ -212,6 +220,8 @@ class ScheduledTaskStore(ABC):
             once a schedule has no remaining occurrences.
         :param delegation_ref: Names the authorization grant a deployment uses to
             act as the owner when the task fires; never a credential.
+        :param trigger_config: The event trigger the task runs on, already
+            validated by its provider. Servers that read it skip the task's rule.
         :param first_run_at: Epoch seconds the first run must fall at, checked
             against the schedule computed from the task's recorded creation timestamp, in
             the same write. ``None`` skips the check. A timer requires it and saves it as
@@ -293,6 +303,24 @@ class ScheduledTaskStore(ABC):
         del owner_user_id, generation, check_generation, after, limit, exclude_agent_ids
         return [], None
 
+    def scan_tasks_page(
+        self,
+        *,
+        after: tuple[int, str] | None = None,
+        limit: int = 100,
+    ) -> builtins.list[tuple[int, str, str | None, str]]:
+        """Page every task row across every workspace, in primary-key batches.
+
+        A privileged retention backfill scan, like the reaper's host scan:
+        fixed-size batches walk the ``(workspace_id, id)`` primary-key index
+        with no other SQL predicate, so one query examines only the rows it
+        returns — every filter, including the continue-target and deleted
+        ones, is applied by the caller. Rows are ``(workspace_id, task_id,
+        session_id, state)``. Stores without this operation must fail closed:
+        the caller keeps every session.
+        """
+        raise NotImplementedError
+
     def list_for_agent(
         self, agent_id: str, *, after: str | None = None, limit: int = 100
     ) -> tuple[builtins.list[ScheduledTask], str | None]:
@@ -361,6 +389,7 @@ class ScheduledTaskStore(ABC):
         last_run_at: int | None = None,
         last_run_conversation_id: str | None = _UNSET,
         expected_schedule: ScheduledTask | None = None,
+        trigger_config: dict[str, Any] | None = _UNSET,
         guard: Callable[[ScheduledTask], None] | None = None,
     ) -> ScheduledTask | None:
         """
@@ -375,8 +404,11 @@ class ScheduledTaskStore(ABC):
         clearing a host binding or nulling out a deleted last-run conversation.
 
         Passing ``rrule`` updates the recurring trigger; ``None``
-        leaves it unchanged. ``mcp_services`` replaces the task's MCP services
-        (an empty tuple clears them); ``None`` leaves them unchanged.
+        leaves it unchanged. Passing a ``trigger_config`` makes the task event
+        triggered; an explicit ``None`` removes the trigger, so the task runs on
+        its rule again. ``mcp_services``
+        replaces the task's MCP services (an empty tuple clears them); ``None``
+        leaves them unchanged.
 
         Passing ``agent_id`` rebinds the task to a different agent, which
         switches the harness its future firings run. The fire path reads
@@ -384,18 +416,27 @@ class ScheduledTaskStore(ABC):
         conversation, so past runs keep the agent they actually ran.
 
         ``expected_schedule`` guards the recurrence, session mode, execution
-        target, agent and MCP services read before validation. A mismatch raises
+        target, agent, MCP services and permission mode read before validation. A mismatch raises
         a conflict before any changes are saved; callers must reload and
         revalidate before retrying.
 
         ``guard`` is called with the task as locked for this update, before any
-        change. Whatever it raises aborts the update with nothing saved. It runs
-        while the task row is locked, so it should do bounded work.
+        change. Whatever it raises aborts the update with nothing saved, except what
+        a pause's separate writes below skipped. It runs while the task row is
+        locked, so it should do bounded work.
 
         Pausing the task, or setting ``max_retries`` below the attempt of a retry
         that is waiting to start, records that retry as ``skipped`` in the same write.
         Pausing also skips an occurrence queued behind the task's previous run, and
-        so does changing ``overlap_mode`` from ``queue`` to ``skip``.
+        so does changing ``overlap_mode`` from ``queue`` to ``skip``. Pausing an
+        unpaused task also skips all its waiting Run now requests by the time it
+        commits; later ones still start. With more than a bounded page waiting, the
+        pause is retried after separate writes skip them a page at a time. Each of
+        those writes checks ``guard``, ``expected_schedule`` and the accounts too,
+        so a rejected pause usually skips nothing, but one rejected after some of
+        them committed keeps their skips. A pause that keeps finding new requests
+        raises a ``CONFLICT`` :class:`OmnigentError` without pausing, also keeping
+        those skips; pausing again carries on.
 
         Returns ``None`` if the task does not exist.
 
@@ -454,6 +495,7 @@ class ScheduledTaskStore(ABC):
         scheduled_task_id: str,
         *,
         guard: Callable[[ScheduledTask], None] | None = None,
+        drain_history: bool = True,
     ) -> bool:
         """
         Delete a scheduled task. Idempotent.
@@ -464,9 +506,55 @@ class ScheduledTaskStore(ABC):
         :param scheduled_task_id: Opaque task identifier.
         :param guard: Validate the current task under its row lock before deletion.
             Raising leaves the task and history unchanged.
+        :param drain_history: When false, purge at most one history page. Call again
+            until the tombstone is gone, even without the persistent scheduler.
         :returns: ``True`` if newly deleted; ``False`` if missing or already deleted.
         """
         ...
+
+    def list_event_triggered_tasks(
+        self, *, provider: str, after: str | None = None, limit: int = 500
+    ) -> tuple[builtins.list[ScheduledTask], str | None]:
+        """The active tasks for one trigger provider among a page of the workspace's tasks.
+
+        Pass the returned cursor as ``after`` for the next page; ``None`` means the last
+        page was read. Stores without event triggers return no tasks, so no event fires.
+        """
+        del provider, after, limit
+        return [], None
+
+    def record_event_run(
+        self,
+        task: ScheduledTask,
+        *,
+        now: int,
+        trigger_key: str,
+        host_id: str | None,
+        max_runs_per_minute: int,
+    ) -> EventRunOutcome:
+        """Record a pending run for one provider event, under the task lock.
+
+        The run waits for the host owner's scheduler to claim it, like a Run now
+        request. ``trigger_key`` is the event's occurrence key, which also names
+        the event, so the run stores no other event data. Runs are unique per key,
+        so a redelivered event is a ``"duplicate"``. Once the task has
+        ``max_runs_per_minute`` runs from the last minute, a further event is
+        dropped as ``"rate_limited"``, and one ``skipped`` run per minute records
+        that. A task no longer active with an event trigger records nothing
+        (``"inactive"``); one whose trigger or continued session changed since
+        *task* was read records nothing either (``"stale"``), so the caller can
+        match the event against the task as stored.
+
+        :param task: The matched task, as listed.
+        :param now: Unix epoch seconds the event is recorded at.
+        :param trigger_key: The event's occurrence key.
+        :param host_id: The run's host, as for any occurrence of the task.
+        :param max_runs_per_minute: The task's per-minute cap on runs.
+        :returns: How the event was recorded. Stores without event triggers
+            return ``"inactive"``.
+        """
+        del task, now, trigger_key, host_id, max_runs_per_minute
+        return "inactive"
 
     def get_default_timezone(self, user_id: str | None) -> str | None:
         """
@@ -533,6 +621,7 @@ class ScheduledTaskStore(ABC):
         *,
         limit: int = 100,
         after_id: str | None = None,
+        scheduled_through: int | None = None,
     ) -> tuple[builtins.list[ScheduledTaskRun], str | None]:
         """
         List one page of a task's runs ordered by ``scheduled_at DESC, id DESC``
@@ -545,6 +634,8 @@ class ScheduledTaskStore(ABC):
 
         :param scheduled_task_id: The task whose runs to return.
         :param limit: Maximum number of runs per page. Defaults to 100.
+        :param scheduled_through: Include only occurrences scheduled at or before
+            this epoch. Uses the task/time index without scanning newer history.
         :param after_id: Return runs ordered after this run id (exclusive).
         :returns: ``(runs, next_cursor)``.
         """

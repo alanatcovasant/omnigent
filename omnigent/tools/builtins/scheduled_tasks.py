@@ -23,6 +23,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from omnigent.entities.scheduled_task import (
+    DEFAULT_AUTOMATION_PROJECT_NAME,
     DEFAULT_SCHEDULED_TASK_RETRIES,
     MAX_SCHEDULED_TASK_RETRIES,
 )
@@ -101,15 +102,16 @@ class SysScheduledTaskCreateTool(Tool):
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
         return (
-            "Create a scheduled task: a saved prompt that runs an agent session "
-            "on a recurring schedule (RRULE). Provide the agent to run, the "
-            "prompt to send it, and the recurrence rule. The workspace is optional: "
-            "a connected-host directory (defaulting to its home), or a repository URL "
-            "for managed_sandbox (defaulting to the provider's repository). With "
+            "Create an automation: a saved prompt that runs an agent session on a "
+            "recurring schedule (rrule) or on Omnigent events (trigger_config). "
+            "Provide the agent to run, the prompt to send it, and either an rrule "
+            "or a trigger_config. The workspace is optional: a connected-host "
+            "directory (defaulting to its home), or a repository URL for "
+            "managed_sandbox (defaulting to the provider's repository). With "
             "connected_host, optionally pin a host and/or a workspace on it; with no "
             "pinned host it runs on your live host at fire time (the owner must have an online "
             "host then, else the run is recorded as failed). The task fires "
-            "automatically on its schedule until deleted."
+            "automatically until paused or deleted."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -134,6 +136,22 @@ class SysScheduledTaskCreateTool(Tool):
                             ),
                         },
                         "rrule": {"type": "string", "description": _RRULE_DESC},
+                        "trigger_config": {
+                            "type": "object",
+                            "description": (
+                                "Event trigger config in place of rrule; each matching event "
+                                "starts one run whose prompt lists the event. For Omnigent "
+                                "session and Factory events, pass "
+                                "{'provider': 'omnigent', 'events': [...]} with "
+                                "optional filters: agent_id, agent_ids, project_id, project_ids, "
+                                "session_ids, created_by_session_id, labels, title_contains, "
+                                "muted_session_ids, include_own_sessions. Events: "
+                                "session.created, session.renamed, session.archived, "
+                                "session.unarchived, turn.completed, "
+                                "turn.failed, input.requested, input.resolved, comment.created, "
+                                "ticket.created, ticket.updated, ticket.ask, ticket.comment."
+                            ),
+                        },
                         "agent_id": {
                             "type": "string",
                             "description": (
@@ -258,7 +276,10 @@ class SysScheduledTaskCreateTool(Tool):
                             "description": (
                                 "Optional project to file every fired session into, by "
                                 "name: your existing project with this name, or a new one "
-                                "if you have none. Do not set project_id with it."
+                                "if you have none. Do not set project_id with it. With "
+                                "neither project field and no session_id, new sessions go "
+                                f"into the '{DEFAULT_AUTOMATION_PROJECT_NAME}' project, "
+                                "created if missing; pick another only if the user names one."
                             ),
                         },
                         "workflow_id": {"type": "string", "description": _WORKFLOW_ID_DESC},
@@ -267,16 +288,16 @@ class SysScheduledTaskCreateTool(Tool):
                             "description": _WORKFLOW_DETAILS_DESC,
                         },
                         "project_id": {
-                            "type": "string",
+                            "type": ["string", "null"],
                             "description": (
                                 "Optional existing project id to file every fired session "
-                                "into. Do not set project_name with it."
+                                "into. Do not set project_name with it. Send JSON null only "
+                                "when the user wants the runs in no project."
                             ),
                         },
                     },
                     "required": [
                         "name",
-                        "rrule",
                         "agent_id",
                         "permission_mode",
                     ],
@@ -365,6 +386,15 @@ class SysScheduledTaskUpdateTool(Tool):
                             ),
                         },
                         "rrule": {"type": "string", "description": _RRULE_DESC},
+                        "trigger_config": {
+                            "type": ["object", "null"],
+                            "description": (
+                                "Replace the task's event trigger, in the shape "
+                                "sys_scheduled_task_create takes; the task then runs on "
+                                "events instead of a schedule. Send null with an rrule to "
+                                "turn an event-triggered task back into a scheduled one."
+                            ),
+                        },
                         "agent_id": {
                             "type": "string",
                             "description": (
@@ -692,6 +722,118 @@ class SysReminderSetTool(Tool):
                         },
                     },
                     "required": ["message"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+
+
+class SysTriggerSubscriptionUpdateTool(Tool):
+    """Update filter/mute conditions on the calling session's own ``omnigent`` event trigger.
+
+    Dispatched to ``PATCH /v1/scheduled-tasks/{id}/trigger-subscription``. Scoped
+    server-side to the calling session's continued ``omnigent`` trigger; cannot
+    modify prompt, permission mode, execution target, schedule, state, or other
+    automations.
+    """
+
+    @classmethod
+    def name(cls) -> str:
+        """:returns: ``"sys_trigger_subscription_update"``."""
+        return "sys_trigger_subscription_update"
+
+    @classmethod
+    def description(cls) -> str:
+        """:returns: Human-readable description of the tool."""
+        return (
+            "Mute or unmute sessions, or narrow the event filters, on the omnigent event "
+            "trigger that continues this session (for example, mute a noisy polling "
+            "session, or drop an event). A change that would widen the trigger, such as "
+            "adding an event or clearing a filter, is refused: that needs the person's "
+            "approval through sys_scheduled_task_update. Cannot change the prompt, "
+            "permission mode, schedule, or any other automation. Safety events (input.requested, "
+            "turn.failed, ticket.ask) are never muted. Pass the scheduled_task_id of that "
+            "trigger, as sys_scheduled_task_create returned it."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        """:returns: OpenAI-format tool schema."""
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name(),
+                "description": self.description(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "scheduled_task_id": {
+                            "type": "string",
+                            "description": (
+                                "ID of the omnigent event trigger continuing this session, "
+                                "as sys_scheduled_task_create returned it."
+                            ),
+                        },
+                        "mute_session_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "Session IDs to add to muted_session_ids (suppresses routine "
+                                "turn/status/comment noise; never mutes input.requested, "
+                                "turn.failed or ticket.ask)."
+                            ),
+                        },
+                        "unmute_session_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Session IDs to remove from muted_session_ids.",
+                        },
+                        "muted_session_ids": {
+                            "type": ["array", "null"],
+                            "items": {"type": "string"},
+                            "description": (
+                                "Replace muted_session_ids wholesale (empty list or null clears). "
+                                "Do not combine with mute_session_ids or unmute_session_ids."
+                            ),
+                        },
+                        "events": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Replace the subscribed Omnigent event types.",
+                        },
+                        "project_ids": {
+                            "type": ["array", "null"],
+                            "items": {"type": "string"},
+                            "description": "Restrict to these project IDs; null clears.",
+                        },
+                        "agent_ids": {
+                            "type": ["array", "null"],
+                            "items": {"type": "string"},
+                            "description": "Restrict to these agent IDs; null clears.",
+                        },
+                        "session_ids": {
+                            "type": ["array", "null"],
+                            "items": {"type": "string"},
+                            "description": (
+                                "Restrict session events to these session IDs; null clears."
+                            ),
+                        },
+                        "created_by_session_id": {
+                            "type": ["string", "null"],
+                            "description": (
+                                "Restrict to sessions created by this session; null clears."
+                            ),
+                        },
+                        "labels": {
+                            "type": ["object", "null"],
+                            "additionalProperties": {"type": "string"},
+                            "description": "Require matching key-value labels; null clears.",
+                        },
+                        "title_contains": {
+                            "type": ["string", "null"],
+                            "description": "Case-insensitive title substring filter; null clears.",
+                        },
+                    },
+                    "required": ["scheduled_task_id"],
                     "additionalProperties": False,
                 },
             },
