@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import stat
+from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -789,3 +790,339 @@ def test_sandbox_resolve_wraps_policy_failure(
     spec = OSEnvSpec(sandbox=OSEnvSandboxSpec(type="linux_bwrap"))
     with pytest.raises(MuseSandboxError, match="cannot sandbox Muse"):
         MuseSandbox.resolve(spec, cwd=tmp_path, provider=None)
+
+
+# ---------------------------------------------------------------------------
+# TurnStream correlation and follow loop
+# ---------------------------------------------------------------------------
+
+
+class _StreamClient:
+    """Minimal client for TurnStream: a subscription tap and a close future."""
+
+    def __init__(self) -> None:
+        self._label = "muse"
+        self.handlers: list[Any] = []
+        self._closed = asyncio.get_running_loop().create_future()
+
+    def subscribe(self, handler: Any) -> Any:
+        self.handlers.append(handler)
+        return lambda: self.handlers.remove(handler)
+
+    async def wait_closed(self) -> None:
+        return await self._closed
+
+
+def _tap_stream_events(client: _StreamClient, events: list[tuple[str, dict[str, Any]]]) -> None:
+    for method, params in events:
+        client.handlers[0](method, params)
+
+
+async def test_turn_stream_tap_correlates_items_and_deltas() -> None:
+    from omnigent.inner.muse.msp_client import TurnStream
+
+    client = _StreamClient()
+    stream = TurnStream(client, "sess-1")
+    try:
+        # Wrong session is dropped entirely.
+        client.handlers[0]("item/started", {"sessionId": "other", "item": {"itemId": "x"}})
+        assert stream._queue.empty()
+
+        # Item lifecycle without turnId is dropped until correlated.
+        client.handlers[0]("item/started", {"sessionId": "sess-1", "item": "nope"})
+        client.handlers[0]("item/started", {"sessionId": "sess-1", "item": {"itemId": "i-1"}})
+        assert stream._queue.empty()
+
+        # itemId carrying turnId registers and queues.
+        client.handlers[0](
+            "item/started",
+            {"sessionId": "sess-1", "item": {"itemId": "i-1", "turnId": "t-1"}},
+        )
+        assert stream._queue.qsize() == 1
+        assert stream._item_turns == {"i-1": "t-1"}
+
+        # Delta correlates through the registered item.
+        client.handlers[0]("item/delta", {"sessionId": "sess-1", "itemId": "i-1", "delta": "x"})
+        _method, params = stream._queue.get_nowait()
+        assert params["turnId"] == "t-1"
+        # Unknown-item delta is dropped.
+        client.handlers[0]("item/delta", {"sessionId": "sess-1", "itemId": "ghost", "delta": "x"})
+
+        # item/completed unregisters the item.
+        client.handlers[0](
+            "item/completed",
+            {"sessionId": "sess-1", "item": {"itemId": "i-1", "turnId": "t-1"}},
+        )
+        assert "i-1" not in stream._item_turns
+    finally:
+        stream.close()
+    assert stream._item_turns == {}
+    assert client.handlers == []
+    stream.close()  # idempotent
+
+
+async def test_turn_stream_follow_yields_until_terminal() -> None:
+    from omnigent.inner.muse.msp_client import TurnStream
+
+    client = _StreamClient()
+    stream = TurnStream(client, "sess-1")
+
+    async def pump() -> None:
+        await asyncio.sleep(0)
+        client.handlers[0](
+            "item/delta",
+            {"sessionId": "sess-1", "turnId": "t-1", "itemId": "i", "delta": "hi"},
+        )
+        client.handlers[0](
+            "turn/completed",
+            {"sessionId": "sess-1", "turnId": "t-1", "terminal": "completed"},
+        )
+
+    task = asyncio.create_task(pump())
+    with stream:
+        events = [event async for event in stream.follow("t-1")]
+    await task
+    kinds = [type(event).__name__ for event in events]
+    assert kinds == ["MspTextDelta", "MspTurnCompleted"]
+
+
+async def test_turn_stream_follow_raises_on_close() -> None:
+    from omnigent.inner.muse.msp_client import TurnStream
+
+    client = _StreamClient()
+    stream = TurnStream(client, "sess-1")
+
+    async def die() -> None:
+        await asyncio.sleep(0)
+        client._closed.set_result(None)
+
+    task = asyncio.create_task(die())
+    with pytest.raises(MspConnectionClosed, match="host died mid-turn"):
+        async for _event in stream.follow("t-1"):
+            pass
+    await task
+    stream.close()
+
+
+# ---------------------------------------------------------------------------
+# MspTransport.run_turn event-loop branches
+# ---------------------------------------------------------------------------
+
+
+class _WireStream:
+    def __init__(self, events: list[object]) -> None:
+        self.events = events
+
+    def __enter__(self) -> _WireStream:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        del exc_info
+
+    async def follow(self, turn_id: str) -> AsyncIterator[object]:
+        del turn_id
+        for event in self.events:
+            yield event
+
+
+class _TurnClient:
+    def __init__(self, stream: _WireStream, turn_id: str = "t-1") -> None:
+        self._stream = stream
+        self.turn_id = turn_id
+        self.sent: list[tuple[str, list[dict[str, Any]], str | None]] = []
+
+    async def send_turn(self, session_id: str, parts: list[dict[str, Any]], **kwargs: Any) -> str:
+        self.sent.append((session_id, parts, kwargs.get("reasoning_effort")))
+        return self.turn_id
+
+    def open_stream(self, session_id: str) -> _WireStream:
+        del session_id
+        return self._stream
+
+
+async def test_transport_run_turn_maps_item_kinds_to_events() -> None:
+    from omnigent.inner.muse.msp_client import (
+        MspApprovalRequested,
+        MspItemUpdate,
+        MspTextDelta,
+    )
+    from omnigent.inner.muse.muse_executor import (
+        MuseApprovalRequested,
+        MuseReasoningDelta,
+        MuseTextDelta,
+        MuseTurnFinished,
+        MuseTurnStarted,
+    )
+
+    stream = _WireStream(
+        [
+            MspItemUpdate("started", {"itemId": "r-1", "kind": "reasoning"}),
+            MspTextDelta("thinking", "r-1"),
+            MspTextDelta("answer", "a-1", field="text"),
+            MspTextDelta("summary line", "x-1", field="summary.0"),
+            MspApprovalRequested("sess-1", "ap-1", {"toolName": "shell"}),
+            MspTokenUsage(session_id="sess-1", prompt_tokens=3, output_tokens=4),
+            MspTurnCompleted("sess-1", "t-1", terminal="completed"),
+        ]
+    )
+    client = _TurnClient(stream)
+    transport = MspTransport(client=client)
+    transport._item_kinds["r-1"] = "reasoning"
+
+    events = [
+        event
+        async for event in transport.run_turn(
+            "sess-1", parts=[MuseTextInput("go")], reasoning_effort="low"
+        )
+    ]
+    assert isinstance(events[0], MuseTurnStarted)
+    assert isinstance(events[1], MuseReasoningDelta)
+    assert isinstance(events[2], MuseTextDelta)
+    assert isinstance(events[3], MuseReasoningDelta)
+    assert isinstance(events[4], MuseApprovalRequested)
+    finished = events[-1]
+    assert isinstance(finished, MuseTurnFinished)
+    assert finished.state == "completed"
+    # The approval's requirement id is cached for the later decision.
+    assert ("sess-1", "ap-1") in transport._approval_requirements
+    # reasoning_effort is forwarded to turn/start.
+    assert client.sent[0][2] == "low"
+
+
+async def test_transport_run_turn_terminal_state_normalization() -> None:
+    from omnigent.inner.muse.msp_client import MspTurnCompleted
+    from omnigent.inner.muse.muse_executor import MuseTurnFinished
+
+    for terminal, kind, expected in (
+        ("canceled", None, "cancelled"),
+        ("retracted", None, "cancelled"),
+        ("completed", "authRequired", "failed"),
+    ):
+        stream = _WireStream(
+            [MspTurnCompleted("sess-1", "t-1", terminal=terminal, error_kind=kind)]
+        )
+        transport = MspTransport(client=_TurnClient(stream))
+        events = [event async for event in transport.run_turn("sess-1", text="hi")]
+        finished = events[-1]
+        assert isinstance(finished, MuseTurnFinished)
+        assert finished.state == expected
+
+
+async def test_transport_run_turn_rejected_start_preserves_session() -> None:
+    class RejectingClient:
+        def open_stream(self, session_id: str) -> _WireStream:
+            return _WireStream([])
+
+        async def send_turn(self, *args: Any, **kwargs: Any) -> str:
+            raise MspError(1, "rejected", kind="invalid")
+
+    transport = MspTransport(client=RejectingClient())
+    with pytest.raises(MuseTransportError) as exc_info:
+        async for _event in transport.run_turn("sess-1", text="hi"):
+            pass
+    assert exc_info.value.preserve_session is True
+
+
+async def test_transport_run_turn_idle_timeout_is_retryable() -> None:
+    class SlowStream:
+        def __enter__(self) -> SlowStream:
+            return self
+
+        def __exit__(self, *exc_info: object) -> None:
+            del exc_info
+
+        async def follow(self, turn_id: str) -> AsyncIterator[object]:
+            del turn_id
+            await asyncio.sleep(5)
+            yield  # pragma: no cover
+
+    class SlowClient:
+        async def send_turn(self, *args: Any, **kwargs: Any) -> str:
+            return "t-1"
+
+        def open_stream(self, session_id: str) -> SlowStream:
+            return SlowStream()
+
+    transport = MspTransport(client=SlowClient(), idle_timeout=0.01)
+    with pytest.raises(MuseTransportError) as exc_info:
+        async for _event in transport.run_turn("sess-1", text="hi"):
+            pass
+    assert exc_info.value.retryable is True
+
+
+async def test_transport_spawn_client_builds_argv_and_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, Any] = {}
+
+    async def fake_spawn(argv: list[str], **kwargs: Any) -> object:
+        captured["argv"] = argv
+        captured["env"] = kwargs.get("env")
+        captured["cwd"] = kwargs.get("cwd")
+
+        class _Client:
+            def set_server_request_handler(self, handler: Any) -> None:
+                captured["handler"] = handler
+
+            async def close(self) -> None:
+                captured["closed"] = True
+
+        return _Client()
+
+    monkeypatch.setattr("omnigent.inner.muse.msp_transport.MspClient.spawn", fake_spawn)
+    transport = MspTransport(
+        executable="/opt/muse",
+        cwd=str(tmp_path),
+        env={"PATH": "/bin", "MY_TOKEN": "x"},
+        env_passthrough=("MY_TOKEN",),
+        provider="echo",
+    )
+    await transport._spawn_client()
+    assert captured["argv"] == ["/opt/muse", "serve", "--provider", "echo"]
+    assert captured["env"].get("MY_TOKEN") == "x"
+    assert captured["cwd"] == str(tmp_path)
+    assert callable(captured["handler"])
+
+    # Spawn failure propagates and closes nothing extra.
+    async def failing(argv: list[str], **kwargs: Any) -> object:
+        raise RuntimeError("spawn died")
+
+    monkeypatch.setattr("omnigent.inner.muse.msp_transport.MspClient.spawn", failing)
+    with pytest.raises(RuntimeError, match="spawn died"):
+        await MspTransport(executable="/opt/muse")._spawn_client()
+    await transport.close()
+
+
+async def test_cleanup_abandoned_launch() -> None:
+    from omnigent.inner.muse.msp_transport import _cleanup_abandoned_launch
+
+    calls: list[str] = []
+    launch = SimpleNamespace(
+        cleanup=lambda: calls.append("cleanup"),
+        stop_helpers=lambda: calls.append("helpers"),
+    )
+    future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+    future.set_result(launch)
+    _cleanup_abandoned_launch(future)
+    assert calls == ["cleanup", "helpers"]
+
+    cancelled: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+    cancelled.cancel()
+    _cleanup_abandoned_launch(cancelled)
+
+
+async def test_spawn_client_sandbox_launch_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.inner.muse.sandbox_launch import MuseSandboxError
+
+    sandbox = MuseSandbox.__new__(MuseSandbox)
+    sandbox._workspace = None
+
+    def boom(binary: str, args: Any, env: Any) -> None:
+        raise MuseSandboxError("no binary")
+
+    sandbox.launch = boom  # type: ignore[attr-defined]
+    transport = MspTransport(executable="/opt/muse", sandbox=sandbox)
+    with pytest.raises(MuseTransportError, match="cannot launch sandboxed Muse"):
+        await transport._spawn_client()
