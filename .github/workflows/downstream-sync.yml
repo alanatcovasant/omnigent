@@ -1,0 +1,36 @@
+name: Downstream sync
+
+on:
+  schedule:
+    - cron: "23 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: downstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Mirror main from upstream
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh api "repos/${{ github.repository }}/merge-upstream" -f branch=main
+
+      - uses: actions/checkout@v4
+        with:
+          ref: covasant/main
+          fetch-depth: 0
+
+      - name: Rebase patch series onto main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rebase main
+          if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/covasant/main)" ]; then
+            git push --force-with-lease origin HEAD:covasant/main
+          fi
