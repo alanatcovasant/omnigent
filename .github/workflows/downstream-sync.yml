@@ -16,22 +16,20 @@ jobs:
   sync:
     runs-on: ubuntu-24.04
     steps:
-      - name: Mirror main from upstream
-        env:
-          GH_TOKEN: ${{ secrets.FORK_SYNC_PAT }}
-        run: gh api "repos/${{ github.repository }}/merge-upstream" -f branch=main
-
       - uses: actions/checkout@v4
         with:
           ref: covasant/main
           fetch-depth: 0
           token: ${{ secrets.FORK_SYNC_PAT }}
 
-      - name: Rebase patch series onto main
+      - name: Mirror main and rebase patch series
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git rebase main
+          git remote add upstream https://github.com/omnigent-ai/omnigent.git
+          git fetch upstream main
+          git push origin upstream/main:refs/heads/main
+          git rebase origin/main
           if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/covasant/main)" ]; then
             git push --force-with-lease origin HEAD:covasant/main
           fi
