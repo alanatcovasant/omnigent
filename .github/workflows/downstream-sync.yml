@@ -20,7 +20,7 @@ jobs:
         with:
           ref: covasant/main
           fetch-depth: 0
-          token: ${{ secrets.FORK_SYNC_PAT }}
+          ssh-key: ${{ secrets.FORK_SYNC_SSH_KEY }}
 
       - name: Mirror main and rebase patch series
         run: |
