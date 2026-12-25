@@ -45,6 +45,7 @@ from pathlib import Path
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.onboarding.gemini_auth import gemini_auth_has_credential
+from omnigent.onboarding.gemini_gateway import GEMINI_BASE_URL_ENV
 
 _logger = logging.getLogger(__name__)
 
@@ -300,7 +301,7 @@ def resolve_native_antigravity_launch(
     from omnigent.harnesses.antigravity_native.credentials import resolve_antigravity_credentials
 
     try:
-        credentials = resolve_antigravity_credentials()
+        credentials = resolve_antigravity_credentials(include_ambient=False)
     except OmnigentError as exc:
         if exc.code != ErrorCode.INVALID_INPUT:
             raise
@@ -322,6 +323,24 @@ def resolve_native_antigravity_launch(
             "agy will prompt for login on first run."
         )
     return NativeAntigravityLaunch(auth_mode="subscription", model=model)
+
+
+def agy_native_env_unset(env_overrides: dict[str, str]) -> tuple[str, ...]:
+    """Return ambient Gemini auth variables that must not reach the agy child.
+
+    Launch resolution only turns explicitly configured credentials into env
+    overrides. A same-named variable present in those overrides is therefore
+    deliberate and must not be stripped; otherwise the unprefixed ambient names
+    are removed after env merging so a key exported for other tooling cannot
+    preempt agy's seeded OAuth login.
+
+    :param env_overrides: Environment overrides returned by
+        :func:`build_agy_launch` plus any launch-owned additions.
+    :returns: Names for ``TerminalEnvSpec.env_unset``.
+    """
+    return tuple(
+        name for name in ("GEMINI_API_KEY", GEMINI_BASE_URL_ENV) if name not in env_overrides
+    )
 
 
 def should_skip_permissions(

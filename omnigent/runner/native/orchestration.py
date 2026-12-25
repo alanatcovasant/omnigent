@@ -7747,6 +7747,7 @@ async def _auto_create_antigravity_terminal(
         write_tmux_target,
     )
     from omnigent.harnesses.antigravity_native.launch import (
+        agy_native_env_unset,
         build_agy_launch,
         check_argv_token_exposure,
     )
@@ -7877,6 +7878,12 @@ async def _auto_create_antigravity_terminal(
             type(error).__name__,
             extra={"session_id": session_id},
         )
+    env_unset = agy_native_env_unset(env_overrides)
+    scrubbed_launch_env = {
+        name: value
+        for name, value in {**os.environ, **env_overrides}.items()
+        if name not in env_unset
+    }
     # agy's periodic feedback survey shares its "esc to cancel" footer with the
     # running-turn marker, so a web turn injected while it is up is misread as an
     # active turn and lost (#1494). Disable it before launch. agy now runs under
@@ -7887,7 +7894,7 @@ async def _auto_create_antigravity_terminal(
     await asyncio.to_thread(
         ensure_agy_feedback_survey_disabled,
         agy_home_dir(bridge_dir),
-        launch_env={**os.environ, **env_overrides},
+        launch_env=scrubbed_launch_env,
     )
     argv = [argv[0], f"--gemini_dir={agy_gemini_dir(bridge_dir)}", *argv[1:]]
     from omnigent.harnesses.antigravity_native.gateway import wrap_agy_gateway_launch
@@ -7977,6 +7984,7 @@ async def _auto_create_antigravity_terminal(
             command=argv[0],
             args=list(argv[1:]),
             env=env_overrides,
+            env_unset=list(env_unset),
             # Match the local ``omnigent antigravity`` terminal scrollback.
             scrollback=100_000,
             # Let agy's full-screen TUI escape sequences reach the web xterm.

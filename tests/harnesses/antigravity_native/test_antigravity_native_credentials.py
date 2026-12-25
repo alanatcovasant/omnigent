@@ -158,6 +158,33 @@ def test_ambient_gateway(monkeypatch: pytest.MonkeyPatch, prefix: str) -> None:
     assert resolve_antigravity_credentials().base_url == "https://ambient.example/gemini"
 
 
+def test_ambient_key_ignored_for_launch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """An ambient GEMINI_API_KEY must not drive agy launch or set modelProvider."""
+    monkeypatch.setenv("GEMINI_API_KEY", "ambient-fake")
+    monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", "https://ambient.example/gemini/")
+    _, env = build_agy_launch(conversation_id=None, model=None, resume=False)
+    assert env == {}
+    ensure_agy_feedback_survey_disabled(tmp_path / "session", launch_env=env)
+    settings = json.loads(
+        (tmp_path / "session" / ".gemini" / "antigravity-cli" / "settings.json").read_text()
+    )
+    assert "modelProvider" not in settings
+    assert settings["showFeedbackSurvey"] is False
+
+
+def test_prefixed_key_remains_explicit_launch_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    """OMNIGENT_GEMINI_API_KEY is deliberate and still drives the launch."""
+    monkeypatch.setenv("GEMINI_API_KEY", "ambient-fake")
+    monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", "https://ambient.example/gemini/")
+    monkeypatch.setenv("OMNIGENT_GEMINI_API_KEY", "explicit-fake")
+    monkeypatch.setenv("OMNIGENT_GOOGLE_GEMINI_BASE_URL", "https://explicit.example/gemini/")
+    _, env = build_agy_launch(conversation_id=None, model=None, resume=False)
+    assert env == {
+        "GEMINI_API_KEY": "explicit-fake",
+        "GOOGLE_GEMINI_BASE_URL": "https://explicit.example/gemini",
+    }
+
+
 def test_oauth_fallback_removes_bridge_owned_gemini_provider(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

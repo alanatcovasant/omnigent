@@ -83,11 +83,18 @@ class AntigravityCredentials:
         return environment
 
 
-def resolve_antigravity_credentials() -> AntigravityCredentials | None:
+def resolve_antigravity_credentials(
+    *, include_ambient: bool = True
+) -> AntigravityCredentials | None:
     """Resolve the Gemini default, legacy setup key, then ambient credentials.
 
     A configured but invalid provider raises instead of falling back to another
     endpoint or identity. None leaves agy's existing OAuth/ADC behavior intact.
+
+    :param include_ambient: When ``False``, skip the ambient unprefixed
+        ``GEMINI_API_KEY`` fallback. Use this for launch resolution so an
+        ambient key does not preempt seeded OAuth credentials. The
+        ``OMNIGENT_GEMINI_API_KEY`` opt-in remains honored.
     """
     config = load_config()
     provider = default_provider_for_harness(config, "antigravity-native")
@@ -131,10 +138,12 @@ def resolve_antigravity_credentials() -> AntigravityCredentials | None:
             )
         return AntigravityCredentials(key, base_url)
 
-    key_env = getenv_nonempty_with_omnigent_prefix("GEMINI_API_KEY")
+    key_name = "GEMINI_API_KEY" if include_ambient else "OMNIGENT_GEMINI_API_KEY"
+    key_env = getenv_nonempty_with_omnigent_prefix(key_name)
     if key_env is None:
         return None
-    endpoint = getenv_nonempty_with_omnigent_prefix(GEMINI_BASE_URL_ENV)
+    endpoint_name = GEMINI_BASE_URL_ENV if include_ambient else f"OMNIGENT_{GEMINI_BASE_URL_ENV}"
+    endpoint = getenv_nonempty_with_omnigent_prefix(endpoint_name)
     return AntigravityCredentials(
         key_env[1].strip(),
         validate_gemini_base_url(endpoint[1]) if endpoint is not None else GEMINI_API_BASE_URL,

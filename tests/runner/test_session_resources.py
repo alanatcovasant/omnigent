@@ -1335,6 +1335,38 @@ async def test_create_terminal_forwards_tmux_passthrough_opt_in(
 
 
 @pytest.mark.asyncio
+async def test_create_terminal_forwards_env_unset(tmp_path: Path) -> None:
+    """The runner request decoder preserves the terminal env strip list."""
+    resource_registry = _CapturingResourceRegistry(tmp_path)
+    app = create_runner_app(
+        resource_registry=resource_registry,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://runner") as c:
+        resp = await c.post(
+            "/v1/sessions/conv_abc/resources/terminals",
+            json={
+                "terminal": "antigravity",
+                "session_key": "main",
+                "spec": {
+                    "command": "agy",
+                    "os_env_type": "caller_process",
+                    "env_unset": ["GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL"],
+                },
+            },
+        )
+
+    assert resp.status_code == 200
+    assert len(resource_registry.launches) == 1
+    assert resource_registry.launches[0].env_unset == [
+        "GEMINI_API_KEY",
+        "GOOGLE_GEMINI_BASE_URL",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_create_terminal_threads_agent_parent_os_env_through(
     tmp_path: Path,
 ) -> None:

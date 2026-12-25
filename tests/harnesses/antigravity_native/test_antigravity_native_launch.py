@@ -14,6 +14,7 @@ import omnigent.harnesses.antigravity_native.launch as _mod
 from omnigent.harnesses.antigravity_native.launch import (
     NativeAntigravityLaunch,
     agy_binary_path,
+    agy_native_env_unset,
     build_agy_launch,
     resolve_native_antigravity_launch,
     should_skip_permissions,
@@ -384,6 +385,30 @@ class TestBuildAgyLaunch:
             extra_args=(_SKIP_FLAG,),
         )
         assert argv.count(_SKIP_FLAG) == 1
+
+
+# ---------------------------------------------------------------------------
+# agy_native_env_unset
+# ---------------------------------------------------------------------------
+
+
+class TestAgyNativeEnvUnset:
+    """Tests for the ambient credential strip list."""
+
+    def test_strips_unprefixed_auth_pair_when_no_explicit_override(self) -> None:
+        assert agy_native_env_unset({}) == ("GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL")
+
+    def test_keeps_explicit_key_but_strips_ambient_endpoint(self) -> None:
+        assert agy_native_env_unset({"GEMINI_API_KEY": "configured"}) == (
+            "GOOGLE_GEMINI_BASE_URL",
+        )
+
+    def test_keeps_explicit_key_and_endpoint(self) -> None:
+        overrides = {
+            "GEMINI_API_KEY": "configured",
+            "GOOGLE_GEMINI_BASE_URL": "https://gateway.example/gemini",
+        }
+        assert agy_native_env_unset(overrides) == ()
 
 
 # ---------------------------------------------------------------------------
