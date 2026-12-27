@@ -1525,7 +1525,7 @@ def harness_cli_logged_in(
 
     Positive verdicts are cached for :data:`_LOGIN_PROBE_CACHE_TTL_S`
     seconds per family, binary and login scope so readiness refreshes don't exec the
-    vendor CLI on every pass; negative verdicts are never cached, and
+    vendor CLI on every pass; ordinary negative verdicts are never cached, and
     :func:`harness_logout` invalidates the key's entries. A probe with
     *env_unset* has its own cache entries and also caches negative verdicts
     (see :data:`_LOGIN_PROBE_NEGATIVE_CACHE`).
@@ -1557,8 +1557,9 @@ def harness_cli_logged_in(
         return False
     # Positive verdicts are TTL-cached (see the cache block above): logins
     # are sticky, and the readiness loop re-probing a logged-in CLI every
-    # refresh is the ambient storm. Negatives always re-probe so a login
-    # made a moment ago is seen immediately.
+    # refresh is the ambient storm. Negative verdicts re-probe unless the
+    # caller removed credentials with ``env_unset``; those probes are the
+    # expensive per-launch OAuth checks whose timeouts must not serialize.
     isolated_agy = isolated_agy and key == GEMINI_FAMILY
     unset = tuple(sorted(set(env_unset)))
     cache_key = (key, binary, "isolated" if isolated_agy else "default", *unset)
@@ -1596,7 +1597,16 @@ def harness_cli_logged_in(
                 cwd=probe_cwd,
                 **env_kwargs,
             )
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        if unset:
+            with _PROBE_CACHE_LOCK:
+                if len(_LOGIN_PROBE_NEGATIVE_CACHE) >= _PROBE_CACHE_MAX_ENTRIES:
+                    _LOGIN_PROBE_NEGATIVE_CACHE.clear()
+                _LOGIN_PROBE_NEGATIVE_CACHE[cache_key] = (
+                    time.monotonic() + _LOGIN_PROBE_CACHE_TTL_S
+                )
+        return False
+    except OSError:
         return False
     # Dispatch is explicit per spec: a harness that publishes a JSON status
     # object names its boolean field in ``login_status_key`` (Claude

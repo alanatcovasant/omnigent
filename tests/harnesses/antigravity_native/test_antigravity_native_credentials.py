@@ -202,7 +202,7 @@ def test_ambient_key_without_oauth_login_is_kept(
     credentials = resolve_antigravity_credentials()
     assert credentials is not None
     assert credentials.api_key == "ambient-fake"
-    assert agy_native_env_unset() == ()
+    assert agy_native_env_unset(credentials.environment()) == ()
 
 
 def test_prefixed_key_stays_an_explicit_opt_in_over_oauth(

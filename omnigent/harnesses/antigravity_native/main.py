@@ -1205,8 +1205,8 @@ async def _launch_and_record(
     await _write_cli_startup_instructions(client, session_id, bridge_dir)
     # An ambient ``GEMINI_API_KEY`` exported for other tooling would preempt
     # agy's OAuth login inside the session; ``agy_native_env_unset`` strips it
-    # when the credential resolver left OAuth in charge.
-    agy_env_unset = list(agy_native_env_unset())
+    # when launch resolution left OAuth in charge.
+    agy_env_unset = list(agy_native_env_unset(env_overrides))
     # agy's feedback survey shares its "esc to cancel" footer with the running-turn
     # marker, so a web turn injected into this CLI-launched session while the survey
     # is up would be silently lost (#1494). Disable it in the isolated dir agy reads

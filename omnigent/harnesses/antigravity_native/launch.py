@@ -326,17 +326,18 @@ def resolve_native_antigravity_launch(
     return NativeAntigravityLaunch(auth_mode="subscription", model=model)
 
 
-def agy_native_env_unset(environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
+def agy_native_env_unset(
+    env_overrides: Mapping[str, str], environ: Mapping[str, str] | None = None
+) -> tuple[str, ...]:
     """Env var names to strip from an agy child environment.
 
-    An ambient ``GEMINI_API_KEY`` exported for other tooling would preempt the
-    seeded OAuth login inside agy — pinning the session to that key's
-    project quota — so the launch env drops it (and its companion
-    ``GOOGLE_GEMINI_BASE_URL``) whenever the credential resolver declined the
-    ambient key in favor of OAuth. Explicitly configured credentials are never
-    stripped: the resolver returns them, and their env overrides carry the
-    configured values instead.
+    Launch resolution already decided whether a Gemini API key is deliberate:
+    a key present in *env_overrides* stays honored, while an unprefixed ambient
+    key absent from those overrides would preempt agy's seeded OAuth login and
+    is stripped with its companion endpoint override.
 
+    :param env_overrides: Environment overrides returned by
+        :func:`build_agy_launch` plus any launch-owned additions.
     :param environ: Optional environment mapping; defaults to ``os.environ``.
     :returns: ``("GEMINI_API_KEY",)`` — plus ``("GOOGLE_GEMINI_BASE_URL",)``
         when ambient — or ``()``.
@@ -344,14 +345,10 @@ def agy_native_env_unset(environ: Mapping[str, str] | None = None) -> tuple[str,
     env = os.environ if environ is None else environ
     if not (env.get("GEMINI_API_KEY") or "").strip():
         return ()
-    from omnigent.harnesses.antigravity_native.credentials import (
-        resolve_antigravity_credentials,
-    )
-
-    if resolve_antigravity_credentials() is not None:
+    if "GEMINI_API_KEY" in env_overrides:
         return ()
     names = ["GEMINI_API_KEY"]
-    if (env.get(GEMINI_BASE_URL_ENV) or "").strip():
+    if (env.get(GEMINI_BASE_URL_ENV) or "").strip() and GEMINI_BASE_URL_ENV not in env_overrides:
         names.append(GEMINI_BASE_URL_ENV)
     return tuple(names)
 

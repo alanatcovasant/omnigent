@@ -8033,8 +8033,8 @@ async def _auto_create_antigravity_terminal(
         )
     # An ambient ``GEMINI_API_KEY`` exported for other tooling would preempt
     # agy's OAuth login inside the session; ``agy_native_env_unset`` strips it
-    # when the credential resolver left OAuth in charge.
-    agy_env_unset = list(agy_native_env_unset())
+    # when launch resolution left OAuth in charge.
+    agy_env_unset = list(agy_native_env_unset(env_overrides))
     # agy's periodic feedback survey shares its "esc to cancel" footer with the
     # running-turn marker, so a web turn injected while it is up is misread as an
     # active turn and lost (#1494). Disable it before launch. agy now runs under

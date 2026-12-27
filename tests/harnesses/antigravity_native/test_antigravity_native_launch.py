@@ -11,7 +11,6 @@ from pathlib import Path
 import pytest
 
 import omnigent.harnesses.antigravity_native.launch as _mod
-from omnigent.harnesses.antigravity_native.credentials import AntigravityCredentials
 from omnigent.harnesses.antigravity_native.launch import (
     NativeAntigravityLaunch,
     agy_binary_path,
@@ -423,27 +422,35 @@ class TestShouldSkipPermissions:
 
 
 class TestAgyNativeEnvUnset:
-    """Tests for :func:`agy_native_env_unset` (ambient key vs OAuth, #13925)."""
-
-    _RESOLVE = "omnigent.harnesses.antigravity_native.credentials.resolve_antigravity_credentials"
+    """Tests for :func:`agy_native_env_unset` (ambient key vs OAuth)."""
 
     def test_empty_without_ambient_key(self) -> None:
         """No ambient key means nothing to strip."""
-        assert agy_native_env_unset({}) == ()
+        assert agy_native_env_unset({}, {}) == ()
 
-    def test_strips_ambient_key_when_oauth_wins(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Ambient key declined by the resolver gets stripped from the child env."""
-        monkeypatch.setattr(self._RESOLVE, lambda: None)
-        assert agy_native_env_unset({"GEMINI_API_KEY": "stray"}) == ("GEMINI_API_KEY",)
+    def test_strips_ambient_key_when_oauth_wins(self) -> None:
+        """Ambient key absent from launch overrides gets stripped from the child env."""
+        assert agy_native_env_unset({}, {"GEMINI_API_KEY": "stray"}) == ("GEMINI_API_KEY",)
 
-    def test_strips_companion_base_url(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_strips_companion_base_url(self) -> None:
         """The ambient endpoint override leaves with its key."""
-        monkeypatch.setattr(self._RESOLVE, lambda: None)
         environ = {"GEMINI_API_KEY": "stray", "GOOGLE_GEMINI_BASE_URL": "https://x.example/"}
-        assert agy_native_env_unset(environ) == ("GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL")
+        assert agy_native_env_unset({}, environ) == ("GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL")
 
-    def test_keeps_key_when_resolver_uses_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """When the ambient (or configured) key drives auth, nothing is stripped."""
-        creds = AntigravityCredentials("key", "https://api.example/")
-        monkeypatch.setattr(self._RESOLVE, lambda: creds)
-        assert agy_native_env_unset({"GEMINI_API_KEY": "stray"}) == ()
+    def test_keeps_key_when_launch_resolution_uses_it(self) -> None:
+        """A key already chosen by launch resolution is never stripped."""
+        assert agy_native_env_unset({"GEMINI_API_KEY": "stray"}, {"GEMINI_API_KEY": "stray"}) == ()
+
+    def test_does_not_resolve_credentials_a_second_time(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The launch path must not pay for another credential/probe resolution."""
+
+        def fail_if_called() -> object:
+            raise AssertionError("resolver called twice")
+
+        monkeypatch.setattr(
+            "omnigent.harnesses.antigravity_native.credentials.resolve_antigravity_credentials",
+            fail_if_called,
+        )
+        assert agy_native_env_unset({}, {"GEMINI_API_KEY": "stray"}) == ("GEMINI_API_KEY",)

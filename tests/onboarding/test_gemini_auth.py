@@ -453,6 +453,31 @@ def test_oauth_probe_caches_its_negative_verdict(monkeypatch: pytest.MonkeyPatch
     run.assert_called_once()
 
 
+def test_oauth_probe_caches_a_timeout_negative(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A wedged ``agy models`` does not add a serialized timeout to every launch."""
+    monkeypatch.setenv("GEMINI_API_KEY", "ambient-fake")
+    run = _agy_that_accepts_api_keys(monkeypatch)
+    run.side_effect = subprocess.TimeoutExpired(
+        cmd="agy models", timeout=harness_install.READINESS_CLI_PROBE_TIMEOUT_S
+    )
+
+    assert ga.gemini_oauth_login_detected() is False
+    assert ga.gemini_oauth_login_detected() is False
+    run.assert_called_once()
+
+
+def test_plain_probe_does_not_cache_a_timeout_negative(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ordinary probes still re-check promptly so a new login is seen immediately."""
+    run = _agy_that_accepts_api_keys(monkeypatch)
+    run.side_effect = subprocess.TimeoutExpired(
+        cmd="agy models", timeout=harness_install.READINESS_CLI_PROBE_TIMEOUT_S
+    )
+
+    assert harness_cli_logged_in(GEMINI_FAMILY) is False
+    assert harness_cli_logged_in(GEMINI_FAMILY) is False
+    assert run.call_count == 2
+
+
 def test_oauth_probe_ignores_a_key_backed_cached_login(monkeypatch: pytest.MonkeyPatch) -> None:
     """A cached plain-probe pass, earned by the key, doesn't answer the OAuth probe."""
     monkeypatch.setenv("GEMINI_API_KEY", "ambient-fake")
@@ -471,3 +496,18 @@ def test_oauth_probe_sees_keyring_login_despite_api_key(monkeypatch: pytest.Monk
 
     assert ga.gemini_oauth_login_detected() is True
     assert "GEMINI_API_KEY" not in run.call_args.kwargs["env"]
+
+
+def test_oauth_probe_uses_isolated_agy_on_macos(monkeypatch: pytest.MonkeyPatch) -> None:
+    """macOS keyring probes use the same isolated login scope as readiness."""
+    monkeypatch.setattr(sys, "platform", "darwin")
+    seen: dict[str, object] = {}
+
+    def fake_logged_in(key: str, **kwargs: object) -> bool:
+        seen.update(kwargs)
+        return False
+
+    monkeypatch.setattr(harness_install, "harness_cli_logged_in", fake_logged_in)
+    assert ga.gemini_oauth_login_detected() is False
+    assert seen["isolated_agy"] is True
+    assert seen["env_unset"] == ga._API_KEY_LOGIN_ENV

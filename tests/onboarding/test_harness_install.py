@@ -346,7 +346,7 @@ def test_invalidate_probe_caches_forces_fresh_login_probe(
     hi.invalidate_harness_probe_caches()
 
 
-def test_login_probe_never_caches_negative_verdicts(
+def test_plain_login_probe_never_caches_negative_verdicts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Not-logged-in must re-probe every call.
